@@ -5,6 +5,7 @@
 </div>
 
 <div align="center">
+  <a href="https://github.com/tsenturion/F_ckCensorSpotify/actions/workflows/tests.yml"><img src="https://github.com/tsenturion/F_ckCensorSpotify/actions/workflows/tests.yml/badge.svg" alt="Тесты"></a>
   <img src="https://img.shields.io/badge/license-MITNC--1.1-1ed760?style=flat-square" alt="Лицензия MITNC-1.1">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/Spotify-1.3.x-1ed760?style=flat-square" alt="Spotify 1.3.x">
