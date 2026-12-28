@@ -18,6 +18,8 @@ jobs:
           python-version: "3.13"
       - name: Install linter
         run: python -m pip install ruff
+      - name: Install FFmpeg
+        run: choco install ffmpeg --no-progress -y
       - name: Registry, library, HTTP and loudness tests
         working-directory: src/repair/replacements
         run: python -B -X utf8 -m unittest test_replacements -v
