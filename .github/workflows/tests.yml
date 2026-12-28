@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  replacements:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install linter
+        run: python -m pip install ruff
+      - name: Registry, library, HTTP and loudness tests
+        working-directory: src/repair/replacements
+        run: python -B -X utf8 -m unittest test_replacements -v
+      - name: Lint
+        working-directory: src/repair/replacements
+        run: python -m ruff check registry.py service.py metadata_search.py test_replacements.py --select E9,F63,F7,F82

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
+  <title id="title">F_ckCensorSpotify — оригинальный звук без цензуры</title>
+  <desc id="desc">Тёмный баннер с зелёным акцентом, флагом и звуковой волной.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#09110d"/>
+      <stop offset="0.55" stop-color="#101914"/>
+      <stop offset="1" stop-color="#0b100e"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.86" cy="0.22" r="0.55">
+      <stop offset="0" stop-color="#1ed760" stop-opacity="0.24"/>
+      <stop offset="0.5" stop-color="#1ed760" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#1ed760" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#26e26a"/>
+      <stop offset="1" stop-color="#159b46"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#44e67b" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#1ed760" stop-opacity="0.04"/>
+    </linearGradient>
+    <filter id="tile-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <rect width="1280" height="320" fill="url(#bg)"/>
+  <rect width="1280" height="320" fill="url(#glow)"/>
+  <path d="M0 286C178 248 298 303 458 273S762 235 930 266s245 17 350-14v68H0z" fill="url(#line)" opacity="0.2"/>
+  <g filter="url(#tile-shadow)">
+    <rect x="64" y="96" width="88" height="88" rx="24" fill="url(#tile)"/>
+  </g>
+  <path d="M92 116v50" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>
+  <path d="M94 117l32 10v35c0 4-3 7-7 7s-8-3-8-7 4-7 8-7c2 0 4 .6 5 1.6V137l-22-7v25c0 4-3 7-7 7s-8-3-8-7 4-7 8-7c2 0 4 .6 5 1.6z" fill="#ffffff"/>
+  <text x="182" y="145" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="58" font-weight="800" letter-spacing="-1.5">F_ckCensor<tspan fill="#1ed760">Spotify</tspan></text>
+  <text x="184" y="190" fill="#b9c4bd" font-family="Segoe UI, Arial, sans-serif" font-size="23" font-weight="400">Оригинальный звук. Твоя музыка. Без цензуры.</text>
+  <g font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="600">
+    <rect x="184" y="222" width="154" height="38" rx="19" fill="#16251d" stroke="#2a4938"/>
+    <circle cx="208" cy="241" r="4" fill="#1ed760"/>
+    <text x="221" y="246.5" fill="#dcebe2">F_ckCensor</text>
+    <rect x="350" y="222" width="190" height="38" rx="19" fill="#16251d" stroke="#2a4938"/>
+    <text x="373" y="246.5" fill="#dcebe2">точные Spotify ID</text>
+    <rect x="552" y="222" width="144" height="38" rx="19" fill="#16251d" stroke="#2a4938"/>
+    <text x="575" y="246.5" fill="#dcebe2">без паузы</text>
+    <rect x="708" y="222" width="116" height="38" rx="19" fill="#16251d" stroke="#2a4938"/>
+    <text x="731" y="246.5" fill="#dcebe2">Windows</text>
+  </g>
+  <g fill="#1ed760">
+    <rect x="954" y="142" width="6" height="56" rx="3" opacity="0.35"/>
+    <rect x="972" y="126" width="6" height="88" rx="3" opacity="0.5"/>
+    <rect x="990" y="111" width="6" height="118" rx="3" opacity="0.75"/>
+    <rect x="1008" y="136" width="6" height="68" rx="3" opacity="0.45"/>
+    <rect x="1026" y="100" width="6" height="140" rx="3" opacity="0.9"/>
+    <rect x="1044" y="124" width="6" height="92" rx="3" opacity="0.6"/>
+    <rect x="1062" y="146" width="6" height="48" rx="3" opacity="0.4"/>
+    <rect x="1080" y="114" width="6" height="112" rx="3" opacity="0.72"/>
+    <rect x="1098" y="132" width="6" height="76" rx="3" opacity="0.5"/>
+    <rect x="1116" y="103" width="6" height="134" rx="3" opacity="0.85"/>
+    <rect x="1134" y="144" width="6" height="52" rx="3" opacity="0.38"/>
+    <rect x="1152" y="122" width="6" height="96" rx="3" opacity="0.62"/>
+    <rect x="1170" y="110" width="6" height="120" rx="3" opacity="0.78"/>
+    <rect x="1188" y="138" width="6" height="64" rx="3" opacity="0.48"/>
+    <rect x="1206" y="130" width="6" height="80" rx="3" opacity="0.55"/>
+  </g>
+  <circle cx="1220" cy="72" r="24" fill="none" stroke="#1ed760" stroke-opacity="0.2"/>
+  <circle cx="1220" cy="72" r="6" fill="#1ed760" fill-opacity="0.8"/>
+</svg>

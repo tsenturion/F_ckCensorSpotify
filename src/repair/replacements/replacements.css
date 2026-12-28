@@ -1,0 +1,140 @@
+.rpl{--green:#1ed760;--amber:#ffbd55;--dim:#b3b3b3;color:#fff;font-family:var(--encore-body-font-stack,SpotifyMixUI,"Segoe UI",sans-serif);font-size:14px;text-align:left;line-height:1.35;box-sizing:border-box}
+.rpl *{box-sizing:border-box;min-width:0}
+.rpl button,.rpl input,.rpl select{font:inherit;color:inherit;border:none;margin:0;padding:0;background:transparent;letter-spacing:normal}
+.rpl button{cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;gap:7px;line-height:1.2}
+.rpl button:disabled{opacity:.42;cursor:default}
+.rpl button:focus-visible,.rpl input:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.rpl button:hover:not(:disabled){filter:brightness(1.16);color:white}
+.rpl .row{display:flex;gap:9px;align-items:center}
+.rpl svg{flex:none;vertical-align:middle}
+.rpl .push{margin-left:auto}
+.rpl .grow{flex:1}
+.rpl .cut{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.rpl .muted{color:var(--dim);font-size:13px;font-weight:400}
+.rpl .cut.muted{margin-top:3px}
+.rpl .amber{color:var(--amber)}
+.rpl .green{color:var(--green)}
+.rpl .small{height:27px;width:27px;border-radius:20px;flex-shrink:0;color:#ccc}
+.rpl .small:hover{background:#ffffff18}
+.rpl .pill{color:#eee;font-size:13px;font-weight:700;line-height:1;height:32px;border:1px solid #ffffff65;padding:0 12px;border-radius:24px}
+.rpl .pill:hover{background:#ffffff14;border-color:#aaa}
+.rpl .bare{font-size:13px;font-weight:600;min-height:28px;color:#ddd}
+.rpl .bare:hover{text-decoration:underline}
+.rpl .primary{display:flex;background:var(--green);font-weight:700;color:#061509;min-height:44px;width:100%;border-radius:25px;padding:8px 12px;font-size:15px;white-space:normal}
+.rpl .primary:hover:not(:disabled){color:#061509}
+.rpl .tile{display:grid;place-items:center;flex:none;width:43px;height:43px;object-fit:cover;border-radius:5px;background:linear-gradient(130deg,#20483b,#0d3226);color:#65df99}
+#rpl-side{padding:0 9px;flex:none;width:100%;grid-column:1/-1}
+#rpl-side button{width:100%;gap:12px;padding:7px 8px;text-align:left;justify-content:start;border-radius:6px;min-height:54px}
+#rpl-side button:hover,#rpl-side.active button{background:#ffffff12}
+#rpl-side .badge{background:#383838;border-radius:22px;padding:4px 7px;font-size:12px;font-weight:bold}
+#rpl-side.compact{padding:3px}
+#rpl-side.compact button{justify-content:center;padding:0}
+#rpl-side.compact .badge,#rpl-side.compact .grow{display:none}
+#rpl-flag{position:relative;display:grid;place-items:center;width:32px;min-width:28px;height:32px;border:0;border-radius:50%;color:#bbb;cursor:pointer;background:transparent}
+#rpl-flag.warn{background:#ffbc5320;color:#ffbe50}
+#rpl-flag.saved{background:#1ed76020;color:#46dd7b}
+#rpl-flag:hover{filter:brightness(1.23)}
+#rpl-flag.float{position:fixed;right:14px;bottom:96px;z-index:995;background:#242424;box-shadow:0 4px 18px #000a}
+#rpl-flag span{display:grid!important;place-items:center;pointer-events:none}
+#rpl-warning{display:block;position:relative;flex:none;width:auto;z-index:2;min-height:0;margin:4px 0 12px;border-radius:10px;padding:11px 13px 12px;background:linear-gradient(103deg,#312a20,#26231e 86%);border:1px solid #4d3e2a;--accent:var(--amber)}
+#rpl-warning.is-marked{background:#1e2b23;border-color:#2c4635;--accent:var(--green)}
+#rpl-warning .tint{color:var(--accent)}
+#rpl-warning .source{color:#c6c1b6;line-height:17px;font-size:12.5px;margin:2px 0 9px}
+#rpl-warning .title{font-size:15px;font-weight:700}
+#rpl-warning .small{height:23px;width:23px}
+#rpl-warning .miniTrack{height:3px;position:relative;border-radius:4px;background:#ffffff30;min-width:10px;margin-right:4px}
+#rpl-warning .miniTrack i{display:block;height:100%;background:var(--accent);border-radius:4px;position:relative}
+#rpl-warning .miniTrack i:after{content:"";position:absolute;width:7px;height:7px;top:-2px;right:-3px;border-radius:50%;background:var(--accent)}
+#rpl-warning time{font-weight:700;font-size:13px}
+#rpl-warning.float{position:fixed;right:10px;bottom:92px;width:min(355px,90vw);z-index:995;box-shadow:0 12px 45px #000b}
+#rpl-room{position:fixed;z-index:980;display:grid;grid-template-columns:minmax(0,1fr) clamp(325px,33%,405px);gap:8px;background:#000;isolation:isolate;overflow:hidden}
+#rpl-room section,#rpl-room aside{height:100%;border-radius:9px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#555 transparent}
+#rpl-room section{background:linear-gradient(180deg,#193c31,#162720 16%,#121212 360px);padding:0 20px 20px}
+#rpl-room .head{padding:28px 4px 23px;gap:17px}
+#rpl-room .head .tile{width:66px;height:66px;border-radius:11px;color:#68e09c;background:#ffffff13}
+#rpl-room h1,#rpl-room h2,#rpl-room h3{line-height:1.15;font-weight:800;letter-spacing:-.03em;color:white;margin:0}
+#rpl-room h1{font-size:40px}
+#rpl-room .hint{color:#c3d2c9;font-size:13px;margin-top:6px}
+#rpl-room .filters{gap:7px;flex-wrap:wrap;padding:0 0 16px}
+#rpl-room .chip{padding:0 12px;height:33px;border-radius:22px;background:#ffffff16;font-size:13px}
+#rpl-room .chip b{font-size:12px;opacity:.8}
+#rpl-room .chip.on{background:#fff;color:#161616}
+#rpl-room input{border-radius:6px;color:#fff;background:#0005;width:100%;padding:9px 13px;margin-bottom:12px}
+#rpl-room .grid{width:100%;align-items:center;display:grid;gap:13px;grid-template-columns:minmax(0,1.65fr) minmax(0,.84fr) minmax(0,.79fr) 15px;text-align:left;padding:0 13px}
+#rpl-room .columns{font-size:13px;color:#bbb;height:33px;margin-bottom:8px;border-bottom:1px solid #ffffff25}
+#rpl-room .entry{position:relative;min-height:62px;border-radius:6px}
+#rpl-room .entry:hover,#rpl-room .entry.active{background:#ffffff14}
+#rpl-room .entry.active:before{content:"";width:3px;position:absolute;left:0;top:13px;bottom:13px;border-radius:4px;background:var(--green)}
+#rpl-room .reason{color:#d2d2d2;font-size:13px}
+#rpl-room .status{gap:6px;font-size:13px;font-weight:600}
+#rpl-room .compare{color:#ffcf80}
+#rpl-room .warn{color:#dfb46b}
+#rpl-room .done{color:#57d988}
+#rpl-room .pending{color:#8fbeff}
+#rpl-room .about{font-size:12px;color:#a6b6af;margin-top:15px;padding:10px 0;line-height:1.5}
+#rpl-room aside{padding:0 18px 16px;background:linear-gradient(160deg,#212121,#151515 40%);display:flex;flex-direction:column;gap:13px}
+#rpl-room aside>*{flex:none}
+#rpl-room .panelHead{padding:17px 0 0;margin-bottom:5px}
+#rpl-room h2{font-size:20px;letter-spacing:-.02em}
+#rpl-room h3{font-size:21px}
+#rpl-room .selected{gap:13px;padding-bottom:15px;border-bottom:1px solid #ffffff19}
+#rpl-room .selected .tile{width:66px;height:66px}
+#rpl-room .stamp{color:var(--amber);background:#ffbb4419;font-weight:700;padding:4px 9px;border-radius:6px;font-size:13px}
+#rpl-room .box{border-radius:10px;border:1px solid #ffffff0f;background:#222;padding:14px}
+#rpl-room .box.alt{background:#1a2c22;border-color:#317745}
+#rpl-room .version{font-size:15px}
+#rpl-room .desc{font-size:13px;color:#c5c5c5;margin-top:6px;overflow-wrap:anywhere;line-height:1.4}
+#rpl-room .play{height:31px;width:31px;flex:none;border-radius:50%;background:#fff;color:#111}
+#rpl-room .alt .play{background:var(--green)}
+#rpl-room .play:hover{color:#111}
+#rpl-room .preview{margin-top:12px;gap:13px}
+#rpl-room .wave{height:34px;position:relative;display:flex;align-items:center;gap:2px}
+#rpl-room .wave i{flex:1;background:#999;border-radius:3px;min-height:3px}
+#rpl-room .alt .wave i{background:#54cb80}
+#rpl-room .wave span{position:absolute;height:100%;width:2px;background:var(--amber)}
+#rpl-room .wave span:before{position:absolute;content:"";top:-2px;left:-3px;background:var(--amber);width:8px;height:8px;border-radius:8px}
+#rpl-room .times{justify-content:space-between;font-size:11.5px;color:#b8b8b8;margin-top:4px}
+#rpl-room .decision{margin-top:auto;display:flex;flex-direction:column;gap:8px}
+#rpl-room .message{font-size:13px;line-height:1.45;color:#c0c0c0;overflow-wrap:anywhere}
+#rpl-room .registry{font-size:12.5px;color:#d4be91;line-height:1.45}
+#rpl-room .options{flex-wrap:wrap;justify-content:space-between}
+#rpl-room .empty{padding:22px;color:#c2c2c2}
+#rpl-room.tight .grid{grid-template-columns:minmax(0,1fr) 102px 14px;gap:7px;padding:0 7px}
+#rpl-room.tight .reason{display:none}
+#rpl-room.tight section{padding:0 12px 15px}
+#rpl-room.tight .head .tile{display:none}
+#rpl-room.narrow{display:block}
+#rpl-room.narrow.list aside,#rpl-room.narrow.detail section{display:none}
+#rpl-room .backList{display:none}
+#rpl-room.narrow .backList{display:inline-flex}
+.rpl-spot{display:inline-flex;flex:none;align-items:center;padding:1px 5px;color:#ffbd55}
+.rpl-spot.saved{color:#53df85}
+.main-trackList-rowMainContentTitle.rpl-risk::before,.main-trackList-rowMainContentTitle.rpl-done::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;vertical-align:middle;background:#ffbd55;box-shadow:0 0 0 2px #ffbd5526}
+.main-trackList-rowMainContentTitle.rpl-done::before{background:#1ed760;box-shadow:0 0 0 2px #1ed76026}
+/* Для недоступного трека Spotify не может загрузить родной текст: скрываем
+   устаревшую панель текста, пока основной плеер показывает виртуальную версию. */
+body.rpl-virtual-active [data-testid="lyrics-npv-section"]{display:none!important}
+/* Недоступный трек с готовой заменой выглядит и ведёт себя как обычный:
+   возвращаем яркость строки и родную кнопку Play при наведении. */
+.main-trackList-trackListRow.rpl-row-playable .main-trackList-rowSectionIndex > :not(button),
+.main-trackList-trackListRow.rpl-row-playable .main-trackList-rowSectionStart > :not(button),
+.main-trackList-trackListRow.rpl-row-playable .main-trackList-rowSectionVariable > :not(button),
+.main-trackList-trackListRow.rpl-row-playable .main-trackList-rowSectionEnd > :not(button){opacity:1!important}
+.main-trackList-trackListRow.rpl-row-playable:hover .main-trackList-rowMainContentSubTitle a,
+.main-trackList-trackListRow.rpl-row-playable:focus-within .main-trackList-rowMainContentSubTitle a,
+.main-trackList-trackListRow.rpl-row-playable:hover .main-trackList-rowSectionVariable,
+.main-trackList-trackListRow.rpl-row-playable:hover .main-trackList-rowSectionVariable a,
+.main-trackList-trackListRow.rpl-row-playable:focus-within .main-trackList-rowSectionVariable,
+.main-trackList-trackListRow.rpl-row-playable:focus-within .main-trackList-rowSectionVariable a{color:#fff!important}
+.main-trackList-trackListRow.rpl-row-playable:hover .main-trackList-rowImagePlayButton,
+.main-trackList-trackListRow.rpl-row-playable:focus-within .main-trackList-rowImagePlayButton{pointer-events:auto!important;opacity:1!important;position:absolute}
+/* Нативный индикатор играющей строки не всегда успевает перейти на виртуальный
+   трек. Переносим его визуально: эквалайзер — на выбранную строку, номер —
+   на прежнюю нативную строку. */
+body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-current .main-trackList-rowMarker > img[src*="equaliser"],
+body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-trackList-rowMarker > img[src*="equaliser"]{display:none!important}
+body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-current .main-trackList-rowMarker > .main-trackList-number{display:none!important}
+body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-current .main-trackList-rowMarker::before{content:"";display:block;width:14px;height:14px;background:url("/images/equaliser-animated-green.gif") center/contain no-repeat}
+body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-trackList-rowMarker::before{content:attr(data-rpl-number);display:block;font-variant-numeric:tabular-nums}
+body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-trackList-rowMarker{color:var(--text-subdued,#b3b3b3)!important}
+body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-trackList-rowMainContentTitle{color:var(--text-base,#fff)!important}

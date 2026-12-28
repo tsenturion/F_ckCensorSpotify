@@ -1,0 +1,1178 @@
+(() => {
+'use strict';
+if (window.__spotifyReplacements) return;
+window.__spotifyReplacements=true;
+const endpoint='http://127.0.0.1:49838/__LOCAL_KEY__/';
+const style=document.createElement('style'); style.textContent=__CSS__; document.head.append(style);
+const $=(s,node=document)=>node.querySelector(s), $$=(s,node=document)=>Array.from(node.querySelectorAll(s));
+const text=x=>String(x??'').replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
+const normKey=s=>String(s||'').normalize('NFKC').toLocaleLowerCase('ru-RU').replace(/ё/g,'е').replace(/\s+/g,' ').trim();
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const stamp=ms=>Number.isFinite(ms)?Math.floor(ms/60000)+':'+String(Math.floor(ms/1000)%60).padStart(2,'0'):'—';
+const date=n=>new Date(n*1000).toLocaleString('ru-RU',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+const icons={flag:'M5 21V4c4-4 10 4 15 0v11c-5 4-11-4-15 0',close:'M5 5l14 14M19 5 5 19',left:'M15 5l-7 7 7 7',right:'M9 5l7 7-7 7',tick:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M7 12l3 3 7-7',check:'M4 12l5 5L20 6',bars:'M4 9v6m4-10v14m4-16v18m4-14v10m4-8v6',clock:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 6v6l4 2',search:'M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0',refresh:'M3 10a9 9 0 1 1 2 8M3 4v6h6',song:'M9 18V5l12-2v13M9 18a3.5 2.8 0 1 1-7 0 3.5 2.8 0 1 1 7 0M21 16a3.5 2.8 0 1 1-7 0 3.5 2.8 0 1 1 7 0',play:'M6 4l14 8-14 8Z',pause:'M6 5h4v14H6zM14 5h4v14h-4z',link:'M14 3h7v7m0-7L10 14M10 5H4v15h15v-6',copy:'M9 9h12v12H9zM5 15H3V3h12v2'};
+function icon(k,n=18,solid=false){return '<svg aria-hidden="true" width="'+n+'" height="'+n+'" viewBox="0 0 24 24" fill="'+(solid?'currentColor':'none')+'" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+icons[k]+'"/></svg>'}
+const btn=(a,html,cl='',title='')=>'<button type="button" class="'+cl+'" data-rpl="'+a+'" '+(title?'aria-label="'+text(title)+'" title="'+text(title)+'"':'')+'>'+html+'</button>';
+const small=(a,k,title,extra='')=>btn(a,icon(k,17),'small '+extra,title);
+function element(id,cl=''){const el=document.createElement('div');el.className='rpl '+cl;el.id=id;return el}
+const side=element('rpl-side'),card=element('rpl-warning'),room=element('rpl-room');
+let S,flag,libPending,libBusy=false,busy=false,offline=true,known=new Map(),knownByKey=new Map(),knownByTitle=new Map(),catalog=new Map(),state={rows:[],version:-1};
+// Spicetify может заменить объект Player во время инициализации, поэтому не держим старую ссылку.
+const P=new Proxy({},{get(_,k){
+ const player=window.Spicetify?.Player,v=player?.[k];
+ return typeof v==='function'?v.bind(player):v
+}});
+function nativeState(){
+ try{return S?.Platform?.PlayerAPI?.getState?.()||null}catch{return null}
+}
+function nativePosMs(state=nativeState()){
+ return state?Number(state.positionAsOfTimestamp||0)+(state.isPaused?0:Math.max(0,Date.now()-Number(state.timestamp||0))):0
+}
+function nativePaused(){return nativeState()?.isPaused!==false}
+function nativePause(){try{S?.Platform?.PlayerAPI?.pause?.()}catch{}}
+function nativeResume(){try{S?.Platform?.PlayerAPI?.resume?.()}catch{}}
+function nativeSeek(ms){try{S?.Platform?.PlayerAPI?.seekTo?.(ms)}catch{}}
+async function nativePlayUri(uri){return S?.Platform?.PlayerAPI?.play?.({uri},{},{})}
+function ensurePlayerOrigin(){
+ const raw=window.Spicetify,api=raw?.Platform?.PlayerAPI,player=raw?.Player;
+ if(!api||!player||player.origin===api)return;
+ try{Object.defineProperty(player,'origin',{configurable:true,get(){return window.Spicetify?.Platform?.PlayerAPI}})}catch{}
+}
+let tab='all',filter='',selected='',variant=0,detail=false,lookupId='',notice=null,current=null,hidden='',lastUpdate=0,refreshAt=0;
+let job=null,serial=0,audio=null,previous=null,closing=false,manualPreview=false,lastClientError='';
+const statuses={all:'Все',compare:'Сравнить',pending:'В поиске',warn:'В базе',done:'Готово'};
+const statIcons={compare:'bars',pending:'clock',warn:'flag',done:'tick'};
+const valid=u=>/^spotify:track:[A-Za-z0-9]{22}$/.test(u||'');
+const warn=msg=>S?.showNotification?.(msg,true,4200);
+const info=msg=>S?.showNotification?.(msg,false,3000);
+async function request(path,data={},binary=false){
+ const r=await fetch(endpoint+path,{method:'POST',mode:'cors',credentials:'omit',cache:'no-store',redirect:'error',body:JSON.stringify(data),signal:AbortSignal.timeout(binary?120000:15000)});
+ if(!r.ok)throw Error('HTTP '+r.status);
+ return binary?r.arrayBuffer():r.json()
+}
+const diag=msg=>request('diagnostic',{text:msg}).catch(()=>{});
+function sync(data){
+ if(!data||data.same)return;
+ state=data;known=new Map(state.rows.map(t=>[t.uri,t]));offline=false;
+ knownByKey=new Map();knownByTitle=new Map();
+ for(const [uri,t] of known){
+  const title=normKey(t.title),artist=normKey(t.artist);
+  knownByKey.set(title+'\u0001'+artist,uri);
+  const list=knownByTitle.get(title);if(list)list.push(uri);else knownByTitle.set(title,[uri]);
+ }
+ if(S){update(true);if(room.isConnected)showRoom(true)}
+}
+async function status(){
+ if(busy)return;
+ busy=true;
+ try{
+  const result=await request('status',{version:offline?-1:state.version});
+  if(!result.same){sync(result);lastUpdate=Date.now()}
+  offline=false
+ }catch{offline=true}
+ finally{busy=false}
+}
+async function transmit(){
+ if(!libPending||libBusy)return;
+ libBusy=true;
+ const tracks=libPending;
+ try{sync(await request('library',{tracks}));if(libPending===tracks)libPending=null}
+ catch{setTimeout(transmit,8000)}
+ finally{libBusy=false}
+}
+window.addEventListener('replacements-library',ev=>{
+ if(!Array.isArray(ev.detail)||!ev.detail.length)return;
+ libPending=ev.detail;catalog=new Map(ev.detail.map(t=>[t.uri,t]));transmit()
+});
+function art(t){
+ let id=(t.img||'').replace(/^spotify:image:/,'');
+ if(/^[a-f0-9]{40}$/i.test(id))id='https://i.scdn.co/image/'+id;
+ if(!/^https:\/\/(?:i\.scdn\.co|image-cdn(?:-[a-z]+)?\.spotifycdn\.com)\//.test(id))return '<span class="tile">'+icon('song',21)+'</span>';
+ return '<img class="tile" alt="" loading="lazy" src="'+text(id)+'">'
+}
+const playerProbe={calls:0,updates:0,uri:'',error:''};
+function fromPlayer(){
+ playerProbe.calls++;
+ try{
+ ensurePlayerOrigin();
+ const state=nativeState(),x=state?.item||P?.data?.item,u=x?.uri;
+ playerProbe.uri=u||'';
+ if(!valid(u))return null;
+ const m=x.metadata||{},existing=catalog.get(u);
+ if(existing)return {...existing,playable:true,img:existing.img||m.image_url||''};
+ const artists=Array.isArray(x.artists)?x.artists.map(a=>a.name).filter(Boolean):[];
+ if(!artists.length)for(const k of Object.keys(m).filter(k=>/^artist_name(?::\d+)?$/.test(k)).sort())if(m[k])artists.push(m[k]);
+ return {uri:u,title:x.name||m.title||'',artist:artists.join(', '),album:x.album?.name||m.album_title||'',img:m.image_url||m.image_large_url||'',ms:Number(state?.duration||P.getDuration?.()||m.duration||0),playable:true}
+ }catch(e){playerProbe.error=e.name+': '+e.message;return null}
+}
+async function locate(uri){
+ if(uri===current?.uri)return current;
+ if(catalog.has(uri))return catalog.get(uri);
+ if(known.has(uri))return known.get(uri);
+ const data=await S.CosmosAsync.get('https://api.spotify.com/v1/tracks/'+uri.split(':')[2]);
+ if(!data?.name||!data.artists)throw Error('metadata');
+ return {uri,title:data.name,artist:data.artists.map(x=>x.name).join(', '),album:data.album?.name||'',ms:data.duration_ms,img:data.album?.images?.[0]?.url||'',playable:data.is_playable!==false}
+}
+async function mutate(op,t,body={}){
+ if(!t?.uri)return;
+ try{
+  const data=await request(op,{uri:t.uri,track:{uri:t.uri,title:t.title,artist:t.artist,ms:t.ms,album:t.album,img:t.img,playable:t.playable},...body});
+  if(op==='clear'||op==='dismiss'){hidden=t.uri;notice=null}
+  if(op==='mark'){hidden='';selected=t.uri;variant=0;tab='all';filter=''}
+  sync(data);return true
+ }catch(e){warn('Не удалось сохранить действие. Проверь запуск SpotifyModRepair.');diag('Ошибка действия '+op+' '+e.name);return false}
+}
+async function mark(uri,wrong=false){
+ const pos=uri===current?.uri?Math.max(0,Math.round(nativePosMs())):null;
+ try{
+  const t=await locate(uri);
+  if(!t?.artist||!t?.title)throw Error('metadata');
+  if(await mutate('mark',t,{ms:pos,wrong})){
+    info('В заменах · '+t.title+(pos!=null?' · '+stamp(pos):''));
+    if(!parentSlot()&&!room.isConnected){hidden='';showCard(true)}
+    return true
+  }
+ }catch{warn('Не удалось прочитать данные трека. Открой его в Spotify и повтори отметку.')}
+ return false
+}
+function slot(){return $('.main-yourLibraryX-libraryContainer')||$('.main-yourLibraryX-header')?.parentElement||$('.Root__nav-bar nav')||$('.Root__nav-bar')}
+function mountSide(){
+ const node=slot();if(!node)return;
+ if(side.parentNode!==node){
+  const first=Array.from(node.children).find(c=>c.matches('.main-yourLibraryX-header,.main-yourLibraryX-rootListHeader')||c.querySelector('.main-yourLibraryX-header'));
+  if(first)first.after(side);else node.prepend(side)
+ }
+ side.classList.toggle('compact',node.getBoundingClientRect().width<167);
+ side.classList.toggle('active',room.isConnected);
+ const n=state.rows.filter(t=>t.status==='compare').length;
+ const key=n+'-'+offline+'-'+state.rows.length;
+ if(side.dataset.key===key)return;
+ side.dataset.key=key;
+ side.innerHTML=btn('open','<span class="tile">'+icon('flag',22)+'</span><span class="grow"><b class="cut">Замены</b><span class="cut muted">'+(offline?'Нет подключения':n?'На проверке · '+n:'Записей · '+state.rows.length)+'</span></span>'+(n?'<span class="badge">'+n+'</span>':''),'','Открыть замены')
+}
+function parentSlot(){
+ const panel=$('.main-nowPlayingView-container')||$('.main-nowPlayingView-mainContainer')||$('#Desktop_PanelContainer_Id [data-testid="now-playing-view"]')||$('[data-testid="now-playing-view"]');
+ if(!panel||panel.clientWidth<180)return null;
+ // В Spotify 1.3.14 карточка вставляется под блоком названия и исполнителя.
+ const info=panel.querySelector('.main-nowPlayingView-contextItemInfo');
+ if(info?.parentElement){
+  const next=info.nextElementSibling;
+  return next?{node:info.parentElement,before:next}:{node:info.parentElement,after:info};
+ }
+ const cover=panel.querySelector('.main-nowPlayingView-nowPlayingWidget');
+ if(cover?.parentElement){
+  const next=cover.nextElementSibling;
+  return next?{node:cover.parentElement,before:next}:{node:cover.parentElement,after:cover};
+ }
+ const song=panel.querySelector('[data-testid="context-item-info-title"],[data-testid="nowplaying-track-link"],a[href^="/track/"]');
+ if(song){
+  let x=song;
+  while(x&&x!==panel&&x.parentElement!==panel){
+   const b=x.getBoundingClientRect();
+   if(b.width>=panel.clientWidth*.74&&b.height>=48&&b.height<panel.clientHeight*.85&&x.parentElement?.children.length>1){
+    const wrapper=x.parentElement;
+    if(getComputedStyle(wrapper).flexDirection!=='row'||getComputedStyle(wrapper).display!=='flex')return {node:wrapper,after:x}
+   }
+   x=x.parentElement
+  }
+ }
+ const below=panel.querySelector('[data-testid*="lyrics"],[data-testid*="artist-card"],[data-testid*="next-track"]');
+ if(below){let x=below;while(x.parentElement!==panel&&x.parentElement?.children.length===1)x=x.parentElement;return {node:x.parentElement,before:x}}
+ return {node:panel,after:panel.firstElementChild}
+}
+function showCard(force=false){
+ const row=known.get(current?.uri),rec=row?.record||notice;
+ if(!current||room.isConnected||hidden===current.uri||(!row?.marked&&!rec)){card.remove();return}
+ const host=parentSlot();
+ if(!host&&!force&&!card.classList.contains('float')){card.remove();return}
+ card.classList.toggle('float',!host);
+ if(host){
+  if(card.parentElement!==host.node){
+   if(host.before)host.before.before(card);else if(host.after)host.after.after(card);else host.node.prepend(card)
+  }
+ }else if(!card.isConnected)document.body.append(card);
+ const marked=row?.marked,done=row?.status==='done',ready=row?.variants?.length;
+ const key=[current.uri,marked,done,ready,rec?.v,row?.mark,row?.stale,state.active].join('|');
+ if(card.dataset.key!==key){
+  card.dataset.key=key;card.classList.toggle('is-marked',!!marked);
+  const title=done?'Версия выбрана':row?.stale?'Версия обновилась':marked?'Отметка сохранена':'Возможна цензура';
+  const reason=marked?(done?'Сохранено в разделе «Замены»':ready?'Найдено вариантов · '+ready:'Поиск других версий'):'Есть в базе замен для Яндекс Музыки';
+  card.innerHTML='<div class="row"><span class="tint">'+icon(marked?'tick':'flag',16,!marked)+'</span><span class="title cut">'+title+'</span>'+(marked?btn('unmark','Отменить','bare push'):small('dismiss','close','Скрыть до обновления версии','push'))+'</div>'+
+    '<div class="source cut" title="'+text(rec?'Список замен F_ckCensor · '+rec.bucket+' · версия '+rec.v:'')+'">'+reason+'</div>'+
+    '<div class="row"><time class="tint"></time><span class="miniTrack grow"><i></i></span>'+btn(marked?'goto':'mark',icon(marked?'bars':'search',15)+(marked?(ready&&!done?'Сравнить версии':'К заменам'):'Найти оригинал'),'pill')+'</div>';
+ }
+ const at=row?.mark??Math.max(0,nativePosMs());
+ $('time',card).textContent=stamp(at);$('.miniTrack i',card).style.width=Math.min(100,at*100/(current.ms||1))+'%'
+}
+function decorate(){
+ for(const row of $$(ROW_SELECTOR)){
+  const title=row.querySelector('.main-trackList-rowMainContentTitle');if(!title)continue;
+  const uri=rowUri(row,title),t=uri?known.get(uri):null;
+  const kind=t?(t.status==='done'?'done':(t.record||t.marked)?'risk':'none'):'none';
+  title.classList.toggle('rpl-done',kind==='done');
+  title.classList.toggle('rpl-risk',kind==='risk');
+  const ready=kind==='done';
+  row.classList.toggle('rpl-row-playable',ready);
+  if(ready){
+   const play=row.querySelector('.main-trackList-rowImagePlayButton,[data-testid="play-button"]');
+   if(play){play.disabled=false;play.removeAttribute('aria-disabled')}
+  }
+  const marker=row.querySelector('.main-trackList-rowMarker');
+  const currentVirtual=virtual.active&&uri===virtual.uri;
+  let oldNative=false,oldNumber='';
+  if(virtual.active&&!currentVirtual&&virtual.nativeUri&&uri===virtual.nativeUri&&
+     marker?.querySelector('img[src*="equaliser"]')){
+   oldNumber=rowNumberFor(row);oldNative=!!oldNumber;
+  }
+  row.classList.toggle('rpl-row-current',!!currentVirtual);
+  row.classList.toggle('rpl-row-prev-native',oldNative);
+  if(marker){
+   if(oldNative)marker.dataset.rplNumber=oldNumber;
+   else delete marker.dataset.rplNumber;
+  }
+ }
+}
+function rowNumberFor(row){
+ const rows=$$('.Root__main-view .main-trackList-trackListRow'),index=rows.indexOf(row);
+ if(index<0)return '';
+ const number=r=>{
+  const text=r?.querySelector('.main-trackList-number')?.textContent?.replace(/[^\d]/g,'');
+  return text?Number(text):NaN
+ };
+ for(let i=index-1;i>=0;i--){const n=number(rows[i]);if(Number.isFinite(n))return String(n+index-i)}
+ for(let i=index+1;i<rows.length;i++){const n=number(rows[i]);if(Number.isFinite(n))return String(n-(i-index))}
+ return '';
+}
+function update(force=false){
+ if(!S)return;
+ playerProbe.updates++;
+ current=fromPlayer();
+ const u=current?.uri||'';
+ if(lookupId!==u){
+  hidden='';notice=null;lookupId=u;card.classList.remove('float');
+  if(current&&current.title&&!known.has(u)&&!catalog.has(u)){
+   request('lookup',{track:current}).then(d=>{if(lookupId===u){notice=d.record;update(true)}}).catch(()=>{})
+  }
+ }
+ const row=known.get(u),risk=!!(row?.record||notice);
+ if(flag){
+  flag.element.classList.toggle('warn',risk&&!row?.marked);
+  flag.element.classList.toggle('saved',!!row?.marked);
+  const l=row?.marked?'Открыть замену':risk?'Возможна цензура · отметить момент':'Отметить трек для замены';
+  if(flag.label!==l){flag.label=l;flag.icon=icon('flag',18,risk||row?.marked);flag.element.innerHTML=flag.icon;flag.element.title=l;flag.element.setAttribute('aria-label',l)}
+  flag.element.style.display=u?'grid':'none'
+ }
+ mountSide();showCard();if(force)decorate();
+}
+
+
+function position(){
+ if(!room.isConnected)return;
+ const left=$('.Root__nav-bar')||side.closest('nav')||slot();
+ const nav=$('.Root__top-bar')||$('header[data-testid="topbar"]')||$('.main-globalNav-globalNav');
+ const main=$('.Root__main-view')||$('[data-testid="main-view"]')||$('main');
+ const bottom=$('.Root__now-playing-bar')||$('[data-testid="now-playing-bar"]');
+ const a=left?.getBoundingClientRect(),b=main?.getBoundingClientRect(),c=bottom?.getBoundingClientRect(),d=nav?.getBoundingClientRect();
+ const x=Math.max(8,Math.min(innerWidth*.48,a?.right? a.right+8:b?.left||8));
+ const y=Math.max(6,Math.min(105,b?.top>0?b.top:(d?.bottom||60)+5));
+ Object.assign(room.style,{left:x+'px',right:'8px',top:y+'px',bottom:Math.max(76,c?.height?innerHeight-c.top+7:91)+'px'});
+ room.classList.toggle('tight',room.clientWidth<1020);
+ room.classList.toggle('narrow',room.clientWidth<740);
+ room.classList.toggle('detail',detail);room.classList.toggle('list',!detail)
+}
+function openRoom(uri){
+ if(uri){selected=uri;filter='';tab='all';variant=0}
+ detail=!!uri;
+ document.body.append(room);side.classList.add('active');card.remove();
+ showRoom(false);status()
+}
+function closeRoom(){
+ if(job)stopPreview(true);
+ room.remove();side.classList.remove('active');showCard()
+}
+function rowsFor(){
+ const words=filter.trim().toLocaleLowerCase().split(/\s+/);
+ return state.rows.filter(t=>(tab==='all'||(tab==='warn'?t.record:t.status===tab))&&words.every(w=>(t.title+' '+t.artist+' '+t.album).toLocaleLowerCase().includes(w)))
+}
+function renderRows(){
+ const arr=rowsFor();
+ if(!arr.some(t=>t.uri===selected)){selected=arr[0]?.uri||'';variant=0}
+ const html=arr.map(t=>btn('pick:'+t.uri,
+  '<span class="row">'+art(t)+'<span class="grow"><b class="cut">'+text(t.title)+'</b><span class="cut muted">'+text(t.artist)+'</span></span></span>'+
+  '<span class="reason cut">'+text(t.reason)+'</span><span class="status row '+t.status+'">'+icon(statIcons[t.status],16)+
+  (t.stale?'Обновлено':t.status==='warn'?'В базе':statuses[t.status])+'</span>'+icon('right',15),
+  'grid entry '+(t.uri===selected?'active':''),t.artist+' — '+t.title)).join('');
+ $('.entries',room).innerHTML=html||'<div class="empty">'+(offline?'Служба замен недоступна.':!state.size?'Жду данные Spotify…':'В этой группе нет треков.')+'</div>'
+}
+function showRoom(keep){
+ const scroll=keep?$('section',room)?.scrollTop:0,aside=keep?$('aside',room)?.scrollTop:0;
+ const input=$('input',room),isTyping=input&&document.activeElement===input;
+ const checked=state.checked?date(state.checked):'ожидает проверки';
+ room.innerHTML='<section><div class="row head"><span class="tile">'+icon('flag',34)+'</span><div class="grow"><h1>Замены</h1><div class="hint">Отмеченные и недоступные треки</div></div>'+small('refresh','refresh','Проверить обновления базы')+small('exit','close','Закрыть замены')+'</div>'+
+ '<div class="row filters">'+Object.keys(statuses).map(k=>btn('tab:'+k,statuses[k]+' <b>'+(k==='all'?state.rows.length:state.rows.filter(t=>k==='warn'?t.record:t.status===k).length)+'</b>','chip '+(tab===k?'on':''))).join('')+small('search','search','Поиск','push')+'</div>'+
+ '<input aria-label="Поиск по заменам" placeholder="Трек, исполнитель или альбом" value="'+text(filter)+'" '+(filter||isTyping?'':'hidden')+'>'+
+ '<div class="grid columns"><span>Название</span><span class="reason">Причина</span><span>Статус</span><span></span></div><div class="entries"></div>'+
+ '<div class="about">F_ckCensor · '+(state.count||0)+' записей · хранилищ '+(state.stores||0)+'<br>Проверено '+checked+(state.failed?' · сеть недоступна, использована сохранённая база':'')+
+ '<br>Медиатека Spotify · '+(state.size||0)+' треков. Локальных файлов · '+(state.local||0)+'.</div></section><aside></aside>';
+ const search=$('input',room);
+ search.oninput=()=>{filter=search.value;renderRows();renderPanel()};
+ renderRows();renderPanel();position();
+ $('section',room).scrollTop=scroll||0;$('aside',room).scrollTop=aside||0;
+ if(isTyping){search.focus();search.setSelectionRange(filter.length,filter.length)}
+}
+function bounds(t,ms){
+ const point=Math.max(0,Math.min(ms||Infinity,t.mark??Math.min(30000,(ms||60000)*.3)));
+ const start=Math.max(0,Math.min(point-6000,(ms||Infinity)-12000));
+ return {point,start,end:Math.min(start+12000,ms||Infinity)}
+}
+function preview(t,v){
+ const source=!v,ms=v?.ms||t.ms,span=bounds(t,ms);
+ const title=source?'Spotify':v.source,desc=source?(t.playable?'Текущая версия':'Недоступно в Spotify'):v.note;
+ const id=source?'a':'b',active=job?.id===id&&job?.uid===t.uri;
+ let actions='';
+ if(v?.kind==='reference'){
+  actions='<div class="desc">'+text(v.artist)+' · '+text(v.title)+'</div><div class="row options" style="margin-top:10px">'+btn('copy',icon('copy',15)+'Копировать ссылку','pill')+btn('reject','Не подходит','bare')+'</div>'
+ }else if(!source||t.playable){
+  const pos=100*(span.point-span.start)/Math.max(span.end-span.start,1);
+  actions='<div class="row preview">'+btn('preview:'+id,icon(active?'pause':'play',14,true),'play',active?'Остановить сравнение':'Послушать фрагмент')+
+    '<div class="grow"><div class="wave" data-wave="'+id+'" title="Шкала фрагмента">'+
+    Array.from({length:54},(_,i)=>'<i style="height:'+(i%9===0?45:i%3===0?28:15)+'%"></i>').join('')+
+    '<span style="left:'+pos+'%"></span></div><div class="row times"><span>'+stamp(span.start)+'</span><b class="amber">'+stamp(span.point)+'</b><span>'+stamp(span.end)+'</span></div></div></div>'
+ }
+ return '<div class="box '+(v?'alt':'')+'"><div class="row version"><span class="'+(v?'green':'muted')+'">'+icon(source?'bars':v.kind==='reference'?'link':'song',18)+'</span><b class="cut">'+text(title)+'</b><span class="push muted">'+(ms?stamp(ms):'')+'</span></div>'+
+ '<div class="desc">'+text(desc)+'</div>'+actions+'</div>'
+}
+function renderPanel(){
+ const t=known.get(selected),el=$('aside',room);
+ if(!el)return;
+ if(!t){el.innerHTML='<div class="row panelHead">'+small('list','left','К списку','backList')+'<h2>Сравнить версии</h2>'+small('exit','close','Закрыть','push')+'</div><p class="message">Нажми флажок в проигрывателе, чтобы отметить момент для замены.</p>';return}
+ if(variant>=t.variants.length)variant=0;
+ const v=t.variants[variant],ref=v?.kind==='reference',chosen=t.chosen&&v?.id===t.chosen;
+ const idx=t.record;
+ const time=t.mark!=null?'<div class="row">'+icon('flag',16,'amber',true)+'<b>Твоя отметка</b><span class="stamp push">'+stamp(t.mark)+'</span></div>':'';
+ let controls='',note='';
+ if(t.status==='warn'){
+  controls=btn('markSelected',icon('flag',15)+'Отметить и найти оригинал','primary')+btn('dismissSelected','Здесь всё нормально','bare');
+  note='Запись есть в базе замен для Яндекс Музыки. Версия Spotify может отличаться.'
+ }else if(!v){
+  controls=btn('retry','Проверить ещё раз','pill')+btn('reset','Вернуть отклонённые варианты','bare');
+  note=state.active===t.uri?'Проверяю источники…':'Пока нет подходящей версии. Поиск повторится автоматически.'
+ }else if(ref){
+  controls=btn('remember',t.bookmark===v.id?'Ссылка сохранена':'Сохранить ссылку','pill');
+  note='Это карточка публикации. Для сравнения звука нужна доступная запись в медиатеке. Файлы в папке music подхватываются автоматически.'
+ }else{
+  controls=(chosen?btn('full',icon('play',15,true)+'Слушать выбранную версию','primary'):btn('confirm',icon('check')+'Выбрать эту версию','primary'))+
+    (chosen?btn('reset','Отменить выбор','bare'):btn('reject','Не подходит','bare'));
+  note=chosen?'Выбор сохранён для этого трека.':t.mark!=null?'Сравни фрагменты вокруг отметки. Длительность сама по себе не подтверждает оригинал.':'Проверь запись перед выбором версии.'
+ }
+ el.innerHTML='<div class="row panelHead">'+small('list','left','К списку','backList')+'<h2>'+(chosen?'Выбранная версия':'Сравнить версии')+'</h2>'+small('exit','close','Закрыть','push')+'</div>'+
+   '<div class="row selected">'+art(t)+'<div class="grow"><h3 class="cut">'+text(t.title)+'</h3><span class="cut muted">'+text(t.artist)+'</span></div></div>'+time+
+   (idx?'<div class="registry">'+(t.stale?'В базе новая версия. Сравни ещё раз.<br>':'')+'F_ckCensor · № '+text(idx.id)+' · версия '+text(idx.v)+(idx.ms?' · '+stamp(idx.ms):'')+'<br>'+text(idx.bucket)+(idx.updated?' · '+text(new Date(idx.updated).toLocaleDateString('ru-RU')):'')+'</div>':'')+
+   preview(t,null)+(v?'<div class="row"><b>Вариант '+(variant+1)+' из '+t.variants.length+'</b>'+(t.variants.length>1?small('prior','left','Предыдущий вариант','push')+small('next','right','Следующий вариант'):'')+'</div>'+preview(t,v):'')+
+   '<div class="message">'+note+'</div><div class="decision">'+controls+
+   (v&&t.variants.length>1?btn('next','Следующий вариант','bare'):'')+
+   '<div class="row options">'+(t.marked?btn('clear','Снять отметку','bare'):'')+(v?btn('retry','Повторить поиск','bare push'):'')+'</div></div>'
+}
+
+/* ---------- Playback of the selected replacement ---------- */
+// The muted-Spotify state/seek bridge is adapted from Tether00/spicetify-my-version (MIT):
+// https://github.com/Tether00/spicetify-my-version
+const playableVariant=v=>!!v&&(v.kind==='local'||v.kind==='fcensor');
+const variantById=(t,id)=>t?.variants?.find(v=>v.id===id);
+function replacementChoice(uri){
+ const t=known.get(uri);if(!t)return null;
+ let v=variantById(t,t.chosen);
+ if(!v&&t.status==='done')v=t.variants.find(playableVariant);
+ return playableVariant(v)?v:null;
+}
+let audioContext=null;
+function getAudioContext(){
+ if(!audioContext)audioContext=new (window.AudioContext||window.webkitAudioContext)();
+ return audioContext;
+}
+const engine={ready:false,api:null,pb:null,events:null,real:null,shown:{pos:0,at:0},nativeSeekAt:0,hold:false,
+ userVol:null,load:0,uri:null,key:'',failedKey:'',failedAt:0,bypass:false,volumeHooks:false,
+ nativeSetVolume:null,nativeRaise:null,nativeLower:null,nativeSeekTo:null,nativeSeekBy:null,nativePrev:null,
+ nativeGetState:null,nativePause:null,nativeResume:null,nativePlay:null,nativeSkipNext:null};
+let previewTimer=null,clipSource=null,clipGain=null,pendingSeek=0;
+// Недоступный трек не может играть в нативном Spotify. Движок подставляет его
+// состояние в PlayerAPI, поэтому им управляет основной плеер, а звук даёт Web Audio.
+const virtual={active:false,uri:'',track:null,item:null,base:null,queue:[],index:-1,paused:false,ended:false,positionMs:0,nativeUri:''};
+let prefetch=null,prefetchBusy='';
+const clamp=(v,a=0,b=1)=>Math.min(b,Math.max(a,Number(v)||0));
+// Spotify Desktop применяет кубическую кривую к положению ползунка громкости.
+const volumeGain=v=>Math.pow(clamp(v),3);
+const nativePos=s=>s?Number(s.positionAsOfTimestamp||0)+(s.isPaused?0:Date.now()-Number(s.timestamp||0)):0;
+const isLocalOutput=()=>S?.Platform?.ConnectAPI?.state?.activeDevice?.isLocal!==false;
+function saveVolume(vol,held){
+ try{localStorage.setItem('rplPlaybackVolume',JSON.stringify({vol,held}))}catch{}
+}
+function savedVolume(){
+ try{return JSON.parse(localStorage.getItem('rplPlaybackVolume')||'null')}catch{return null}
+}
+function bufferPlayer(buffer,level){
+ const ctx=getAudioContext(),gain=ctx.createGain();gain.gain.value=level;gain.connect(ctx.destination);
+ let src=null,env=null,offset=0,startedAt=0;
+ const p={duration:buffer.duration,ended:false,onended:null,
+  get paused(){return !src},
+  get currentTime(){return src?Math.max(offset,ctx.currentTime-startedAt):offset},
+  get level(){return gain.gain.value},
+  set currentTime(t){const was=!!src;p.pause();offset=Math.min(Math.max(0,Number(t)||0),buffer.duration);p.ended=false;if(was)p.play(.06)},
+  set volume(v){gain.gain.setTargetAtTime(clamp(v),ctx.currentTime,.015)},
+  play(delay=0){
+   if(src)return;ctx.resume().catch(()=>{});
+   const s=src=ctx.createBufferSource(),e=env=ctx.createGain();
+   s.buffer=buffer;s.connect(e).connect(gain);
+   s.onended=()=>{e.disconnect();if(src!==s)return;src=null;offset=buffer.duration;p.ended=true;p.onended?.()};
+   const t=ctx.currentTime+delay;e.gain.setValueAtTime(0,t);e.gain.linearRampToValueAtTime(1,t+.12);
+   startedAt=t-offset;s.start(t,offset);
+  },
+  pause(){
+   if(!src)return;offset=p.currentTime;const t=ctx.currentTime;
+   env.gain.cancelScheduledValues(t);env.gain.setValueAtTime(env.gain.value,t);env.gain.linearRampToValueAtTime(0,t+.06);
+   src.stop(t+.06);src=env=null;
+  },
+  close(){p.pause();setTimeout(()=>gain.disconnect(),600)}
+ };
+ return p;
+}
+function showEngineVolume(){
+ const pb=engine.pb;if(!pb)return;
+ try{pb._muteHelper?.onVolumeChange?.(pb._volume);pb.emitVolume?.()}catch{}
+}
+function setEngineVolume(v){
+ engine.userVol=clamp(v);
+ if(audio)audio.volume=volumeGain(engine.userVol);
+ if(engine.userVol>0.001)saveVolume(engine.userVol,true);
+ showEngineVolume();
+}
+function holdEngineVolume(){
+ if(engine.userVol!==null||!engine.pb)return;
+ if(engine.volumeHooks){
+  engine.userVol=clamp(engine.pb.__volume);
+  engine.pb.__volume=0;engine.nativeSetVolume?.(0);showEngineVolume();
+ }else{
+  engine.userVol=clamp(engine.pb.__volume);engine.nativeSetVolume?.(0);
+ }
+}
+function releaseEngineVolume(){
+ if(engine.userVol===null)return;
+ if(!engine.pb)return;
+ const v=engine.userVol;engine.userVol=null;saveVolume(v,false);
+ if(engine.volumeHooks)engine.pb.__volume=v;
+ engine.nativeSetVolume?.(v);showEngineVolume();
+}
+function refreshEngineState(){
+ if(engine.events&&engine.real){
+  try{engine.events.emit('update',engine.real)}catch{}
+ }
+}
+function rewriteState(s){
+ if(!s?.item?.uri)return s;
+ if(engine.userVol===null)return s;
+ const uri=s.item.uri,mine=audio&&uri===engine.uri;
+ const v=replacementChoice(uri);
+ if(!v)return s;
+ const duration=mine?audio.duration:(Number(v.ms||tDuration(uri))||0)/1000;
+ if(!duration)return s;
+ const pos=mine?audio.currentTime:Math.min(nativePos(s)/1000,duration);
+ engine.shown={pos,at:Date.now()};
+ return {...s,duration:duration*1000,positionAsOfTimestamp:pos*1000,timestamp:engine.shown.at,
+  item:{...s.item,duration:{milliseconds:duration*1000}}};
+}
+function tDuration(uri){
+ const t=known.get(uri);return t?.ms||0;
+}
+function virtualItem(t,base){
+ const bi=base?.item||{},img=t.img||'';
+ const artists=String(t.artist||'').split(',').map(s=>s.trim()).filter(Boolean);
+ return {...bi,uri:t.uri,name:t.title,type:'track',
+  duration:{milliseconds:Math.max(1,Number(t.ms)||1)},isExplicit:false,isPlayable:true,
+  artists:artists.map(name=>({type:'artist',uri:'',name})),
+  album:{...(bi.album||{}),uri:'',name:t.album||'',images:img?[{url:img,label:'standard'}]:[]},
+  metadata:{...(bi.metadata||{}),title:t.title,artist_name:t.artist||'',album_title:t.album||'',
+   duration:String(Math.max(1,Number(t.ms)||1)),requested_uri:t.uri,artist_uri:'',album_uri:'',album_artist:'',
+   album_artist_name:t.artist||'',image_url:img,image_large_url:img,image_small_url:img,image_xlarge_url:img,
+   has_lyrics:'false',media_type:'audio','media.type':'audio',provider:'context',track_player:'audio'}};
+}
+function virtualDurationMs(){
+ const t=virtual.track||{},v=variantById(t,t.chosen)||t.variants?.find(playableVariant);
+ return Math.max(1,Number(audio&&engine.uri===virtual.uri?audio.duration*1000:0)||Number(v?.ms||t.record?.ms||t.ms)||0);
+}
+function virtualPositionMs(){
+ const d=virtualDurationMs();
+ if(audio&&engine.uri===virtual.uri)return Math.max(0,Math.min(d,audio.currentTime*1000));
+ return Math.max(0,Math.min(d,virtual.positionMs||0));
+}
+function virtualState(){
+ const d=virtualDurationMs(),pos=virtualPositionMs();
+ const item={...(virtual.item||{}),duration:{milliseconds:d},
+  metadata:{...(virtual.item?.metadata||{}),duration:String(Math.round(d))}};
+ const restrictions={...(virtual.base?.restrictions||{}),
+  canPause:!virtual.paused,canResume:!!virtual.paused,
+  disallowPausingReasons:virtual.paused?['already_paused']:[],
+  disallowResumingReasons:virtual.paused?[]:['already_playing']};
+ return {...(virtual.base||{}),timestamp:Date.now(),positionAsOfTimestamp:pos,duration:d,
+  isPaused:!!virtual.paused,isBuffering:false,restrictions,item};
+}
+function virtualPause(){
+ if(!virtual.active)return;
+ virtual.positionMs=virtualPositionMs();virtual.paused=true;
+ if(audio)audio.pause();
+ refreshEngineState();update(true);
+}
+async function virtualResume(){
+ if(!virtual.active)return;
+ if(virtual.ended){virtual.ended=false;virtual.positionMs=0;engine.hold=false;if(audio)engineSeek(0)}
+ virtual.paused=false;
+ await getAudioContext().resume().catch(()=>{});
+ if(audio){engine.hold=false;audio.play()}
+ refreshEngineState();engineTick();update(true);
+}
+function virtualSeek(ms){
+ if(!virtual.active)return;
+ const d=virtualDurationMs(),pos=Math.max(0,Math.min(d,Number(ms)||0));
+ virtual.ended=false;
+ if(audio&&engine.uri===virtual.uri){
+  engine.hold=false;audio.currentTime=pos/1000;if(!virtual.paused)audio.play();
+ }else virtual.positionMs=pos;
+ refreshEngineState();
+}
+function finishVirtual(){
+ if(!virtual.active)return false;
+ virtual.positionMs=virtualDurationMs();virtual.paused=true;virtual.ended=true;engine.hold=true;
+ if(audio)audio.pause();
+ refreshEngineState();update(true);return true;
+}
+function leaveVirtualSession(silent=false){
+ if(!virtual.active)return;
+ virtual.active=false;virtual.paused=true;virtual.ended=false;virtual.positionMs=0;virtual.uri='';virtual.track=null;virtual.item=null;
+ virtual.queue=[];virtual.index=-1;
+ document.body.classList.remove('rpl-virtual-active');
+ engine.load++;engine.uri=null;engine.key='';engine.hold=false;
+ if(audio){audio.close();audio=null}
+ releaseEngineVolume();
+ const st=engine.nativeGetState?.()||null;
+ if(st){engine.real=st;if(!silent&&engine.events)try{engine.events.emit('update',st)}catch{}}
+}
+function collectVirtualQueue(uri){
+ const seen=new Set(),out=[];
+ for(const row of $$('.Root__main-view '+ROW_SELECTOR)){
+  const title=row.querySelector('.main-trackList-rowMainContentTitle');if(!title)continue;
+  const u=rowUri(row,title);if(u&&!seen.has(u)){seen.add(u);out.push(u)}
+ }
+ if(uri&&!seen.has(uri))return [uri];
+ return out;
+}
+async function startVirtual(t,opts={}){
+ if(!t?.uri||!replacementChoice(t.uri))return false;
+ if(!engine.ready){warn('Плеер Spotify ещё запускается. Повтори через секунду.');return false}
+ if(virtual.active&&virtual.uri===t.uri){
+  if(virtual.paused||virtual.ended)await virtualResume();else refreshEngineState();
+  return true
+ }
+ stopPreview(true);
+ const underlying=engine.nativeGetState?.()||null;
+ const queue=Array.isArray(opts.queue)&&opts.queue.length?opts.queue.slice():collectVirtualQueue(t.uri);
+ if(!queue.includes(t.uri))queue.push(t.uri);
+ // Сначала даём Spotify штатно показать паузу и снять свой индикатор текущей строки,
+ // затем подменяем состояние на виртуальный трек.
+ if(underlying?.isPaused===false){
+  engine.nativePause?.();
+  for(let i=0;i<15;i++){
+   await sleep(40);
+   const paused=engine.nativeGetState?.()?.isPaused;
+   const indicator=$('.Root__main-view .main-trackList-rowMarker img[src*="equaliser"]');
+   if(paused&&!indicator)break
+  }
+ }
+ virtual.active=true;virtual.uri=t.uri;virtual.track=t;virtual.base=underlying||virtual.base||{};
+ virtual.nativeUri=underlying?.item?.uri||'';virtual.item=virtualItem(t,virtual.base);
+ virtual.queue=queue;virtual.index=queue.indexOf(t.uri);virtual.paused=false;virtual.ended=false;virtual.positionMs=0;
+ document.body.classList.add('rpl-virtual-active');
+ engine.failedKey='';engine.failedAt=0;
+ engine.load++;engine.uri=null;engine.key='';engine.hold=false;
+ if(audio){audio.close();audio=null}
+ prefetch=null;prefetchBusy='';
+ releaseEngineVolume();
+ engine.real=virtualState();
+ refreshEngineState();engineTick();update(true);
+ return true
+}
+async function playNativeFromVirtual(uri){
+ leaveVirtualSession(true);
+ try{await nativePlayUri(uri);return true}
+ catch(e){warn('Не удалось включить следующий трек в Spotify.');diag('Переход из виртуального плеера '+e.name);return false}
+}
+async function advanceVirtual(dir){
+ if(!virtual.active)return false;
+ const step=dir<0?-1:1;
+ if(step<0&&audio&&audio.currentTime>3){engineSeek(0);return true}
+ for(let i=virtual.index+step;i>=0&&i<virtual.queue.length;i+=step){
+  const uri=virtual.queue[i];if(uri===virtual.uri||!valid(uri))continue;
+  const t=known.get(uri);
+  if(t?.playable===false){
+   if(replacementChoice(uri)){await startVirtual(t,{queue:virtual.queue});return true}
+   continue
+  }
+  return playNativeFromVirtual(uri)
+ }
+ if(step>0)return finishVirtual();
+ engineSeek(0);return true
+}
+function nextTrackUri(){
+ try{if(nativeState()?.repeat===2)return ''}catch{}
+ const lists=[];
+ try{lists.push(S?.Queue?.nextTracks)}catch{}
+ try{lists.push(nativeState()?.nextItems)}catch{}
+ for(const list of lists){
+  if(!Array.isArray(list))continue;
+  for(const entry of list){
+   if(!entry||entry.provider==='ad')continue;
+   const item=entry.contextTrack||entry;
+   if(item?.metadata?.is_advertisement==='true')continue;
+   const uri=item?.uri||entry.uri;
+   if(valid(uri))return uri;
+  }
+ }
+ return '';
+}
+function schedulePrefetch(){
+ if(!engine.ready||engine.bypass)return;
+ const next=nextTrackUri();
+ if(!next||next===engine.uri){prefetch=null;return}
+ const v=replacementChoice(next);
+ if(!v){prefetch=null;return}
+ if(prefetch?.key===v.key||prefetchBusy===v.key)return;
+ prefetch=null;prefetchBusy=v.key;
+ request('audio',{uri:next,id:v.id,clip:false,start:0},true).then(raw=>{
+  if(prefetchBusy!==v.key)return;
+  if(nextTrackUri()===next&&engine.uri!==next)prefetch={key:v.key,uri:next,raw};
+ }).catch(()=>{}).finally(()=>{if(prefetchBusy===v.key)prefetchBusy=''});
+}
+function attachEngineAudio(buffer,at,variant){
+ audio?.close();engine.hold=false;
+ const a=audio=bufferPlayer(buffer,volumeGain(engine.userVol??1));
+ a.currentTime=at;
+ a.onended=()=>{
+  if(audio!==a)return;
+  if(engine.real?.repeat===2)return engineSeek(0);
+  engine.hold=true;
+  try{if(engine.api?.skipToNext)engine.api.skipToNext();else P.next()}catch{}
+ };
+ refreshEngineState();
+}
+function engineSeek(t){
+ if(virtual.active){virtualSeek(t*1000);return}
+ if(!audio)return;engine.hold=false;audio.currentTime=t;refreshEngineState();
+ const dur=Number(engine.real?.duration||0);
+ if(engine.nativeSeekTo&&dur&&t*1000<dur-5000){engine.nativeSeekAt=Date.now();engine.nativeSeekTo(t*1000)}
+}
+async function startEngineAudio(uri,variant){
+ const token=++engine.load;
+ try{
+  let raw;
+  if(!virtual.active&&prefetch&&prefetch.uri===uri&&prefetch.key===variant.key){raw=prefetch.raw;prefetch=null}
+  else raw=await request('audio',{uri,id:variant.id,clip:false,start:0},true);
+  if(token!==engine.load||engine.uri!==uri||replacementChoice(uri)?.id!==variant.id)return;
+  const buffer=await getAudioContext().decodeAudioData(raw.slice(0));
+  if(token!==engine.load||engine.uri!==uri||replacementChoice(uri)?.id!==variant.id)return;
+  const state=nativeState()||engine.real;
+  const pos=virtual.active?0:Math.max(0,Math.min(buffer.duration,nativePos(state)/1000));
+  holdEngineVolume();
+  attachEngineAudio(buffer,pos>=2?pos:0,variant);
+  if(!nativePaused()){try{audio.play()}catch{}}
+  refreshEngineState();
+ }catch(e){
+  if(token!==engine.load)return;
+  audio?.close();audio=null;engine.hold=false;engine.failedKey=variant.key;engine.failedAt=Date.now();
+  releaseEngineVolume();refreshEngineState();
+  if(virtual.active&&virtual.uri===uri){leaveVirtualSession();warn('Не удалось открыть замену в основном плеере.');diag('Виртуальный трек не загружен '+e.name);return}
+  warn('Не удалось получить замену из хранилища F_ckCensor. Повторю позже.');
+  diag('Замена не загружена '+variant.kind+' '+e.name);
+ }
+}
+async function initEngine(){
+ for(let i=0;i<160;i++){
+  if(S?.Platform?.PlayerAPI&&S.Platform.PlaybackAPI&&(S.Platform.PlaybackAPI.__volume>=0||i>45))break;
+  await sleep(100);
+ }
+ const api=S?.Platform?.PlayerAPI,pb=S?.Platform?.PlaybackAPI;
+ if(!api||!pb)return;
+ engine.api=api;engine.pb=pb;
+ getAudioContext();
+ engine.nativeSetVolume=pb.setVolume?.bind(pb);
+ engine.nativeRaise=pb.raiseVolume?.bind(pb);
+ engine.nativeLower=pb.lowerVolume?.bind(pb);
+ engine.nativeSeekTo=api.seekTo?.bind(api);
+ engine.nativeSeekBy=api.seekBy?.bind(api);
+ engine.nativePrev=api.skipToPrevious?.bind(api);
+ engine.nativeGetState=api.getState?.bind(api);
+ engine.nativePause=api.pause?.bind(api);
+ engine.nativeResume=api.resume?.bind(api);
+ engine.nativePlay=api.play?.bind(api);
+ engine.nativeSkipNext=api.skipToNext?.bind(api);
+ try{
+  Object.defineProperty(pb,'_volume',{configurable:true,
+   get(){return engine.userVol!==null&&isLocalOutput()?engine.userVol:this.__volume},
+   set(v){this.__volume=v;try{this._muteHelper?.onVolumeChange?.(this._volume)}catch{};if(engine.userVol===null&&isLocalOutput()&&v>=0)saveVolume(v,false)}
+  });
+  engine.volumeHooks=true;
+ }catch{engine.volumeHooks=false}
+ if(engine.volumeHooks&&engine.nativeSetVolume){
+  pb.setVolume=async v=>(engine.userVol!==null&&isLocalOutput()?setEngineVolume(v):engine.nativeSetVolume(v));
+  if(engine.nativeRaise)pb.raiseVolume=async()=>engine.userVol!==null&&isLocalOutput()?setEngineVolume(engine.userVol+.0625):engine.nativeRaise();
+  if(engine.nativeLower)pb.lowerVolume=async()=>engine.userVol!==null&&isLocalOutput()?setEngineVolume(engine.userVol-.0625):engine.nativeLower();
+ }
+ const saved=savedVolume();
+ if(saved?.held){engine.userVol=clamp(saved.vol);showEngineVolume()}
+ else if(saved&&engine.nativeSetVolume&&Math.abs(Number(saved.vol)-Number(pb.__volume))>.005)engine.nativeSetVolume(saved.vol);
+ try{engine.real=api.getState?.()||null}catch{engine.real=null}
+ try{
+  const events=api.getEvents?.();
+  if(events&&typeof events.emit==='function'){
+   engine.events=events;const emit=events.emit.bind(events);
+   events.emit=(type,data)=>{
+    if(type==='update'&&data?.item){
+     if(virtual.active){
+      const switched=data.item.uri!==virtual.nativeUri&&data.item.uri!==virtual.uri;
+      if(!switched){engine.real=virtualState();return emit(type,rewriteState(engine.real))}
+      leaveVirtualSession(true);
+     }
+     if(data!==engine.real){
+      const restarted=audio&&data.item.uri===engine.real?.item?.uri&&data.positionAsOfTimestamp<1500&&nativePos(engine.real)>3000&&Date.now()-engine.nativeSeekAt>2000;
+      if(restarted){engine.hold=false;audio.currentTime=0}
+      engine.real=data;
+     }
+     data=rewriteState(data);
+    }
+    return emit(type,data);
+   };
+  }
+ }catch{}
+ if(engine.nativeGetState)api.getState=()=>virtual.active?virtualState():engine.nativeGetState();
+ if(engine.nativePause)api.pause=async(...args)=>virtual.active?virtualPause():engine.nativePause(...args);
+ if(engine.nativeResume)api.resume=async(...args)=>virtual.active?virtualResume():engine.nativeResume(...args);
+ if(engine.nativePlay)api.play=async(...args)=>{
+  if(virtual.active)leaveVirtualSession();
+  return engine.nativePlay(...args);
+ };
+ if(engine.nativeSkipNext)api.skipToNext=async(...args)=>virtual.active?advanceVirtual(1):engine.nativeSkipNext(...args);
+ if(engine.nativeSeekTo)api.seekTo=async ms=>{
+  if(virtual.active){virtualSeek(ms);return}
+  return audio?engineSeek(ms/1000):engine.nativeSeekTo(ms)
+ };
+ if(engine.nativeSeekBy)api.seekBy=async ms=>{
+  if(virtual.active){virtualSeek(virtualPositionMs()+Number(ms||0));return}
+  return audio?engineSeek(audio.currentTime+ms/1000):engine.nativeSeekBy(ms)
+ };
+ if(engine.nativePrev)api.skipToPrevious=async(...args)=>{
+  if(virtual.active){
+   if(audio&&audio.currentTime>3)return engineSeek(0);
+   return advanceVirtual(-1)
+  }
+  if(!audio)return engine.nativePrev(...args);
+  if(audio.currentTime>3)return engineSeek(0);
+  engine.nativeSeekAt=Date.now();if(engine.nativeSeekTo)await engine.nativeSeekTo(0);
+  return engine.nativePrev(...args);
+ };
+ engine.ready=true;
+ setInterval(engineTick,250);
+}
+function enterOriginalPreview(){
+ engine.bypass=true;engine.load++;
+ if(audio){audio.close();audio=null}
+ engine.uri=null;engine.key='';engine.hold=false;releaseEngineVolume();refreshEngineState();
+}
+function exitOriginalPreview(){
+ engine.bypass=false;engine.uri=null;engine.key='';refreshEngineState();engineTick();
+}
+function engineTick(){
+ if(!engine.ready||!engine.api)return;
+ if(engine.bypass)return;
+ let state=engine.real;try{const fresh=engine.api.getState?.();if(fresh)state=fresh}catch{}
+ if(!state?.item)return;
+ if(state!==engine.real)engine.real=state;
+ if(!isLocalOutput()){if(audio&&!audio.paused)audio.pause();return}
+ const uri=state.item.uri||null,v=uri?replacementChoice(uri):null,key=v?v.key:'';
+ if(virtual.active&&!v){leaveVirtualSession();return}
+ const retry=!!v&&!audio&&v.key===engine.failedKey&&Date.now()-engine.failedAt>20000;
+ if(uri!==engine.uri||key!==engine.key||retry){
+  const same=uri===engine.uri;
+  if(audio){
+   if(!v&&same&&engine.real?.duration){engine.nativeSeekAt=Date.now();engine.nativeSeekTo?.(Math.min(audio.currentTime*1000,engine.real.duration))}
+   audio.close();audio=null;
+  }
+  engine.load++;engine.uri=uri;engine.key=key;engine.hold=false;
+  releaseEngineVolume();
+  if(v)startEngineAudio(uri,v);
+  refreshEngineState();
+ }
+ if(!audio)return;
+ if(engine.volumeHooks&&engine.pb.__volume>0&&engine.userVol!==null){
+  engine.userVol=clamp(engine.pb.__volume);engine.pb.__volume=0;engine.nativeSetVolume?.(0);audio.volume=volumeGain(engine.userVol);
+ }
+ if(state.isPaused)audio.pause();
+ else if(!engine.hold){
+  if(audio.paused&&!audio.ended)audio.play();
+  const dur=Number(state.duration||0);
+  if(engine.nativeSeekTo&&dur&&nativePos(state)>dur-5000&&Date.now()-engine.nativeSeekAt>2000){
+   engine.nativeSeekAt=Date.now();engine.nativeSeekTo(0);
+  }
+  if(Math.abs(engine.shown.pos+(Date.now()-engine.shown.at)/1000-audio.currentTime)>.3)refreshEngineState();
+ }
+ if(engine.userVol!==null&&!virtual.active)schedulePrefetch();
+}
+
+/* ---------- Preview fragments and panel player ---------- */
+function stopClip(){
+ if(clipSource){const s=clipSource;clipSource=null;try{s.stop()}catch{}}
+ if(clipGain){try{clipGain.disconnect()}catch{}clipGain=null}
+}
+function stopPreview(pauseNative=true){
+ serial++;
+ if(previewTimer){clearTimeout(previewTimer);previewTimer=null}
+ stopClip();
+ const old=job;job=null;
+ if(old?.kind==='original'){
+  if(pauseNative)nativePause();
+  enterOriginalPreviewExit(old);
+ }
+ if(room.isConnected)renderPanel();
+}
+function enterOriginalPreviewExit(old){
+ if(old?.bypass)exitOriginalPreview();
+}
+async function togglePreview(t,id){
+ if(!t)return;
+ const v=t.variants?.[variant];
+ if(id==='a'&&!t.playable)return;
+ if(id==='b'&&!playableVariant(v))return;
+ if(job?.id===id&&job?.uid===t.uri&&(id==='a'||job.variant===v.id)){stopPreview(true);return}
+ stopPreview(true);
+ const span=bounds(t,t.ms);
+ if(id==='a'){
+  const my={id:'a',kind:'original',uid:t.uri,serial:++serial,bypass:true};job=my;
+  enterOriginalPreview();if(room.isConnected)renderPanel();
+  try{
+   if(current?.uri!==t.uri){
+    await nativePlayUri(t.uri);
+    for(let i=0;i<45&&nativeState()?.item?.uri!==t.uri;i++)await sleep(100);
+   }
+   if(job!==my)return;
+   nativeSeek(span.start);
+   if(nativePaused())nativeResume();
+   previewTimer=setTimeout(()=>{
+    previewTimer=null;if(job!==my)return;
+    nativePause();
+    job=null;exitOriginalPreview();
+    if(room.isConnected)renderPanel();
+   },12000);
+  }catch(e){
+   if(job===my){job=null;exitOriginalPreview();if(room.isConnected)renderPanel()}
+   warn('Не удалось включить фрагмент Spotify.');diag('Фрагмент Spotify '+e.name);
+  }
+  return;
+ }
+ const my={id:'b',kind:'clip',uid:t.uri,variant:v.id,serial:++serial};job=my;
+  if(!nativePaused())nativePause();
+ if(room.isConnected)renderPanel();
+ try{
+  const raw=await request('audio',{uri:t.uri,id:v.id,clip:true,start:span.start},true);
+  if(job!==my)return;
+  const ctx=getAudioContext();
+  const buffer=await ctx.decodeAudioData(raw.slice(0));
+  if(job!==my)return;
+  await ctx.resume().catch(()=>{});
+  const src=ctx.createBufferSource();clipGain=ctx.createGain();clipGain.gain.value=volumeGain(P?.getVolume?.()??1);
+  src.buffer=buffer;src.connect(clipGain).connect(ctx.destination);
+  clipSource=src;src.onended=()=>{if(clipSource===src)clipSource=null;if(job===my){job=null;if(room.isConnected)renderPanel()}};
+  src.start();
+ }catch(e){
+  if(job===my){job=null;if(room.isConnected)renderPanel()}
+  warn('Не удалось получить фрагмент выбранной версии.');
+  diag('Фрагмент замены '+e.name);
+ }
+}
+async function playFullReplacement(t,v){
+ if(!t||!playableVariant(v))return;
+ if(t.playable){
+  try{
+   if(current?.uri!==t.uri){await nativePlayUri(t.uri);for(let i=0;i<45&&nativeState()?.item?.uri!==t.uri;i++)await sleep(100)}
+   else if(nativePaused())nativeResume();
+  }catch(e){warn('Не удалось включить трек в Spotify.');diag('Запуск замены '+e.name)}
+ }else{
+  await startVirtual(t,{queue:collectVirtualQueue(t.uri)});
+ }
+}
+
+/* ---------- UI actions ---------- */
+function mountFlag(){
+ const host=$('.main-nowPlayingBar-extraControls');
+ if(flag?.element?.isConnected){
+  if(host&&flag.element.parentElement!==host){host.prepend(flag.element);flag.element.classList.remove('float')}
+  return;
+ }
+ const el=document.createElement('button');el.id='rpl-flag';el.type='button';el.dataset.rpl='flag';
+ el.innerHTML='<span></span>';el.style.display='none';
+ if(host)host.prepend(el);
+ else{el.classList.add('float');document.body.append(el)}
+ flag={element:el,label:'',icon:''};
+}
+function selectedRow(){return known.get(selected)}
+function selectedVariant(){
+ const t=selectedRow();return t?.variants?.[variant]||null;
+}
+function chosenVariant(t){
+ const v=variantById(t,t?.chosen);
+ if(v)return v;
+ return t?.status==='done'?t.variants?.find(playableVariant)||null:null;
+}
+function stopEverythingForAction(){
+ if(job)stopPreview(true);
+}
+async function handleReplacementAction(action){
+ if(!action)return;
+ const getSelected=selectedRow,getVariant=selectedVariant,t=getSelected(),v=getVariant();
+ if(action==='open'||action==='flag'){
+  getAudioContext().resume().catch(()=>{});
+  openRoom(action==='flag'&&current?.uri?current.uri:'');return;
+ }
+ if(action==='exit'){stopPreview(true);closeRoom();return}
+ if(action==='refresh'){
+  lastUpdate=Date.now();request('refresh',{}).catch(()=>{});
+  info('Проверяю обновления базы и хранилищ…');status();return;
+ }
+ if(action==='search'){
+  const input=$('input',room);if(!input)return;input.hidden=false;input.focus();return;
+ }
+ if(action.startsWith('tab:')){
+  stopPreview(true);tab=action.slice(4);selected='';variant=0;detail=false;filter='';showRoom(true);return;
+ }
+ if(action.startsWith('pick:')){
+  stopPreview(true);selected=action.slice(5);variant=0;detail=true;showRoom(true);return;
+ }
+ if(action==='list'){stopPreview(true);detail=false;showRoom(true);return}
+ if(action==='prior'||action==='next'){
+  if(!t||!t.variants.length)return;
+  stopPreview(true);
+  variant=(variant+(action==='next'?1:-1)+t.variants.length)%t.variants.length;
+  renderPanel();return;
+ }
+ if(action==='preview:a'){if(t)await togglePreview(t,'a');return}
+ if(action==='preview:b'){if(t)await togglePreview(t,'b');return}
+ if(action==='copy'){
+  if(!v)return;
+  try{await navigator.clipboard.writeText(v.id);info('Ссылка скопирована')}
+  catch{warn('Не удалось скопировать ссылку')}
+  return;
+ }
+ if(action==='confirm'){
+  if(!t||!v)return;stopPreview(true);
+  if(await mutate('select',t,{id:v.id})){variant=0;info('Версия выбрана');if(room.isConnected)renderPanel()}
+  return;
+ }
+ if(action==='reject'){
+  if(!t||!v)return;stopPreview(true);await mutate('reject',t,{id:v.id});return;
+ }
+ if(action==='remember'){
+  if(!t||!v)return;const ok=await mutate('remember',t,{id:v.id});
+  if(ok)info('Ссылка сохранена');return;
+ }
+ if(action==='reset'){if(!t)return;stopPreview(true);await mutate('reset',t,{});return}
+ if(action==='retry'){
+  if(!t)return;await mutate('retry',t,{});info('Повторяю поиск версий…');return;
+ }
+ if(action==='clear'||action==='unmark'){
+  stopPreview(true);const row=action==='unmark'?current:t;
+  if(row)await mutate('clear',row,{});return;
+ }
+ if(action==='dismiss'||action==='dismissSelected'){
+  stopPreview(true);const row=action==='dismiss'?current:t;if(row)await mutate('dismiss',row,{});return;
+ }
+ if(action==='mark'){
+  if(current?.uri&&await mark(current.uri,false)){
+   getAudioContext().resume().catch(()=>{});
+   openRoom(current.uri);
+  }
+  return;
+ }
+ if(action==='markSelected'||action==='wrongSelected'){
+  if(!t)return;stopPreview(true);
+  const pos=current?.uri===t.uri?Math.max(0,Math.round(nativePosMs())):null;
+  if(await mutate('mark',t,{ms:pos,wrong:action==='wrongSelected'}))
+   info('Трек добавлен в раздел «Замены»');
+  return;
+ }
+ if(action==='goto'){
+  getAudioContext().resume().catch(()=>{});
+  openRoom(current?.uri||selected||'');return;
+ }
+ if(action==='full'){
+  if(!t)return;
+  stopPreview(true);
+  await playFullReplacement(t,playableVariant(v)?v:chosenVariant(t));return;
+ }
+}
+function handleUiClick(event){
+ const el=event.target?.closest?.('[data-rpl]');
+ if(!el)return;
+ event.preventDefault();event.stopPropagation();
+ getAudioContext().resume().catch(()=>{});
+ handleReplacementAction(el.dataset.rpl).catch(e=>{
+  diag('Ошибка действия '+e.name);warn('Не удалось выполнить действие. Проверь запуск SpotifyModRepair.');
+ });
+}
+
+/* ---------- Direct clicks on unavailable replaced rows ---------- */
+const ROW_SELECTOR='[data-testid="tracklist-row"], .main-trackList-trackListRow, [role="row"][aria-rowindex]';
+function digTrackUri(value,depth=0,seen=null,budget=null){
+ if(!value||depth>9)return null;
+ if(typeof value==='string')return /^spotify:track:[A-Za-z0-9]{22}$/.test(value)?value:null;
+ if(typeof value!=='object'||value.nodeType||value.window===value)return null;
+ if(!seen)seen=new Set();if(seen.has(value))return null;seen.add(value);
+ if(!budget)budget={n:1500};if(budget.n--<=0)return null;
+ const keys=Object.keys(value);
+ for(let i=0;i<keys.length;i++){
+  const v=value[keys[i]];
+  if(typeof v==='string'){if(v.startsWith('spotify:track:')&&/^spotify:track:[A-Za-z0-9]{22}$/.test(v))return v}
+  else if(v&&typeof v==='object'){const found=digTrackUri(v,depth+1,seen,budget);if(found)return found}
+ }
+ return null;
+}
+function reactTrackUri(element,row){
+ for(let node=element,depth=0;node&&depth<8;node=node.parentElement,depth++){
+  const key=Object.keys(node).find(k=>k.startsWith('__reactProps$'));
+  if(key){const found=digTrackUri(node[key]);if(found)return found}
+  if(node===row)break;
+ }
+ return null;
+}
+function rowUri(row,target=null){
+ for(const a of ['data-uri','data-track-uri']){
+  const v=row.getAttribute(a);if(v&&/^spotify:track:[A-Za-z0-9]{22}$/.test(v))return v;
+ }
+ for(const link of row.querySelectorAll('a[href*="/track/"]')){
+  const m=(link.getAttribute('href')||'').match(/\/track\/([A-Za-z0-9]{22})/);
+  if(m)return 'spotify:track:'+m[1];
+ }
+ const n=row.querySelector("[data-uri^='spotify:track:'], [data-track-uri^='spotify:track:']");
+ if(n){const v=n.getAttribute('data-uri')||n.getAttribute('data-track-uri');if(/^spotify:track:[A-Za-z0-9]{22}$/.test(v||''))return v}
+ // В Spotify 1.3.14 строки не содержат ссылки на трек: ID лежит в React-пропсах.
+ const fromReact=target?reactTrackUri(target,row):null;if(fromReact)return fromReact;
+ // Резерв для строк без React-пропсов — сверяем подписи с медиатекой.
+ const title=row.querySelector('.main-trackList-rowMainContentTitle')?.textContent?.trim();
+ if(!title)return null;
+ let artist=[...row.querySelectorAll('.main-trackList-rowMainContentSubTitle a[href^="/artist/"]')].map(a=>a.textContent.trim()).filter(Boolean).join(', ');
+ if(!artist)artist=(row.querySelector('.main-trackList-rowMainContentSubTitle')?.textContent||'').replace(/^[EЕ]\s+/,'').replace(/\s+/g,' ').trim();
+ const wantedTitle=normKey(title),wantedArtist=normKey(artist);
+ const direct=knownByKey.get(wantedTitle+'\u0001'+wantedArtist);if(direct)return direct;
+ for(const uri of knownByTitle.get(wantedTitle)||[]){
+  const rowArtist=normKey(known.get(uri)?.artist);
+  if(rowArtist===wantedArtist||(wantedArtist&&(rowArtist.includes(wantedArtist)||wantedArtist.includes(rowArtist))))return uri;
+ }
+ return null;
+}
+function directPlayTarget(event){
+ const target=event.target;
+ if(!target?.closest||target.closest('.rpl')||!target.closest(ROW_SELECTOR))return null;
+ if(target.closest('a[href]'))return null;
+ const control=target.closest('button,[role="button"]');
+ if(control){
+  const id=control.getAttribute('data-testid')||'',label=(control.getAttribute('aria-label')||'').toLowerCase();
+  const play=id==='play-button'||control.classList.contains('main-trackList-rowImagePlayButton')||label.startsWith('play')||label.startsWith('pause')||label.startsWith('воспроиз');
+  if(!play)return null;
+ }
+ const row=target.closest(ROW_SELECTOR),uri=row&&rowUri(row,target);
+ if(!uri)return null;
+ const t=known.get(uri);
+ if(!t||t.playable||t.status!=='done')return null;
+ const v=chosenVariant(t);
+ return playableVariant(v)?{t,v}:null;
+}
+let lastDirectPlay='',lastDirectAt=0;
+function handleDirectPlay(event){
+ const hit=directPlayTarget(event);if(!hit)return;
+ event.preventDefault();event.stopPropagation();event.stopImmediatePropagation();
+ const now=Date.now();if(lastDirectPlay===hit.t.uri&&now-lastDirectAt<1200)return;
+ lastDirectPlay=hit.t.uri;lastDirectAt=now;
+ getAudioContext().resume().catch(()=>{});
+ if(virtual.active&&virtual.uri===hit.t.uri){
+  if(virtual.paused||virtual.ended)virtualResume().catch(()=>{});else virtualPause();
+  return;
+ }
+ startVirtual(hit.t,{queue:collectVirtualQueue(hit.t.uri)}).catch(()=>{});
+}
+
+/* ---------- Boot and background status ---------- */
+let started=false;
+async function startup(){
+ if(started)return;started=true;
+ for(let i=0;i<300;i++){if(window.Spicetify?.Player&&window.Spicetify?.Platform?.PlayerAPI)break;await sleep(100)}
+ if(!window.Spicetify?.Player)return;
+ S=window.Spicetify;
+ getAudioContext();
+ document.addEventListener('click',handleUiClick,true);
+ document.addEventListener('click',handleDirectPlay,true);
+ document.addEventListener('dblclick',handleDirectPlay,true);
+ let decorateAt=0;
+ document.addEventListener('pointerover',event=>{
+  if(!event.target?.closest?.(ROW_SELECTOR))return;
+  const now=Date.now();if(now-decorateAt<120)return;decorateAt=now;decorate();
+ },true);
+ document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&room.isConnected){stopPreview(true);closeRoom()}
+ });
+ document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')stopPreview(true)});
+ window.addEventListener('beforeunload',()=>{
+  stopPreview(true);
+  if(virtual.active){virtual.active=false;document.body.classList.remove('rpl-virtual-active')}
+  if(audio){audio.close();audio=null}
+  if(engine.userVol!==null)releaseEngineVolume();
+ });
+ P.addEventListener?.('songchange',()=>{update(true);setTimeout(engineTick,10)});
+ P.addEventListener?.('onplaypause',()=>{
+  update(true);
+  setTimeout(engineTick,10);
+ });
+ P.addEventListener?.('onprogress',()=>{if(engine.ready)engineTick()});
+ P.addEventListener?.('onvolumechange',()=>{
+  if(audio)audio.volume=volumeGain(engine.userVol??1);
+ });
+ initEngine().catch(()=>{});
+ mountFlag();mountSide();update(true);status();
+ setInterval(status,4000);
+ setInterval(()=>{
+  if(!S)return;
+  mountSide();mountFlag();update(true);
+  if(room.isConnected)position();
+  },1200);
+}
+
+/* Read-only diagnostics for the local repair module and support scripts. */
+try{
+ Object.defineProperty(window,'__spotifyReplacementsDebug',{configurable:true,value:{
+  snapshot(){
+   const t=known.get(selected);
+   return {
+    ready:!!S,offline,rows:state.rows.length,version:state.version,probe:playerProbe,error:lastClientError,
+    pdebug:{dynamic:true,pUri:nativeState()?.item?.uri||'',sUri:S?.Player?.data?.item?.uri||''},
+    side:!!$('#rpl-side'),room:room.isConnected,card:card.isConnected,tab,selected,variant,detail,
+    current:current?.uri||'',currentTitle:current?.title||'',
+    chosen:state.rows.filter(x=>x.chosen).length,
+    row:t?{uri:t.uri,title:t.title,status:t.status,chosen:t.chosen,stale:!!t.stale,mark:t.mark??null,
+     variants:t.variants.map(v=>({kind:v.kind,id:v.id,source:v.source,ms:v.ms,key:v.key}))}:null,
+    engine:{ready:engine.ready,uri:engine.uri,key:engine.key,bypass:engine.bypass,
+     playing:!!audio&&!audio.paused,paused:audio?audio.paused:null,duration:audio?.duration||0,
+     position:audio?.currentTime||0,userVol:engine.userVol,gain:audio?.level??0,nativeVol:engine.pb?.__volume??null,
+     stateUri:engine.real?.item?.uri||'',stateDuration:engine.real?.duration||0},
+    prefetch:prefetch?{uri:prefetch.uri,key:prefetch.key,bytes:prefetch.raw.byteLength}:null,prefetchBusy,
+    virtual:{active:virtual.active,playing:!!audio&&!audio.paused,paused:virtual.paused,ended:virtual.ended,
+     uri:virtual.uri,position:virtualPositionMs(),duration:virtualDurationMs(),queue:virtual.queue.length,index:virtual.index},
+    job:job?{id:job.id,kind:job.kind,uid:job.uid,variant:job.variant||''}:null
+   }
+  }
+ }});
+}catch{}
+startup();
+})();

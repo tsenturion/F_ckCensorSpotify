@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Недоступные треки · SoundCloud</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--dim:#a7afb8;--line:#30353c;--orange:#ff9968;--green:#8ad9a5}
+body{margin:0 auto;padding:44px 4vw 60px;max-width:1450px;background:#111316;color:#f6f7fa;font:15px/1.5 "Segoe UI",sans-serif}
+header,nav,.tools,.actions,.meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.tools,.meta{justify-content:space-between}
+.meta{font-size:13px;color:var(--dim);margin-bottom:20px}
+.brand{font-weight:700;letter-spacing:.13em;text-transform:uppercase;color:var(--orange)}
+.brand b{color:var(--green)}
+h1{font-size:clamp(28px,4vw,48px);letter-spacing:-.04em;line-height:1.15;margin:0 0 12px}
+p{color:var(--dim);max-width:810px;margin:0 0 12px}
+a{color:#c6cfd8;text-underline-offset:4px;text-decoration:none}
+a:hover{text-decoration:underline}
+.tools{margin:22px 0 12px;gap:18px}
+nav{gap:7px}
+button,input,.go{color:inherit;font:inherit;font-size:14px;padding:8px 13px;border:1px solid #373d44;border-radius:9px;background:#1a1e22}
+button:hover,.go:hover{background:#282e35;cursor:pointer;text-decoration:none}
+button b{margin-left:7px;font-variant-numeric:tabular-nums;color:#c3cdd5}
+button[aria-pressed=true]{background:#e8eef2;color:#15191f;border-color:#e8eef2}
+button[aria-pressed=true] b{color:inherit}
+input{width:min(100%,300px);padding:10px 14px}
+:focus-visible{outline:2px solid var(--orange);outline-offset:3px}
+.caption{font-size:13px;color:var(--dim);margin:18px 0 8px}
+article{display:grid;grid-template-columns:1fr 1.1fr 160px 115px;gap:25px;align-items:center;border-top:1px solid var(--line);padding:19px 6px}
+article:hover{background:#171a1e}
+article[hidden]{display:none}
+article div{min-width:0;overflow-wrap:anywhere}
+strong,span,small{display:block}
+strong{font-weight:600;line-height:1.35;font-size:16px;margin-bottom:3px}
+span{color:#c2c8ce}
+small{font-size:13px;color:var(--dim);margin-top:5px;font-variant-numeric:tabular-nums}
+.status{font-weight:600;font-size:13px;color:var(--dim)}
+.status:before{content:"";display:inline-block;border-radius:50%;height:7px;width:7px;margin:0 7px 2px 0;background:currentColor}
+[data-kind=confirmed] .status,[data-kind=close] .status{color:var(--green)}
+[data-kind=maybe] .status{color:#f3cb83}
+[data-kind=other] .status{color:#c0aaff}
+.note{margin-top:4px;font-size:14px;color:#cebfa8}
+.actions{justify-content:center;gap:6px;flex-direction:column;font-size:13px}
+.go{color:var(--orange);font-weight:600}
+details{padding:12px 17px;border-radius:10px;border:1px solid var(--line);margin-top:18px;background:#191c20}
+summary{cursor:pointer;color:var(--orange);font-weight:600}
+details p{font-size:14px;margin:12px 0}
+.extra{padding:10px 0;overflow-wrap:anywhere;border-top:1px solid var(--line)}
+.extra a{color:var(--orange)}
+footer{margin-top:16px;padding-top:18px;font-size:13px;border-top:1px solid var(--line);color:var(--dim)}
+@media(max-width:900px){article{grid-template-columns:1fr 1fr;gap:14px}.actions{flex-direction:row;gap:20px;justify-content:start}}
+@media(max-width:570px){article{grid-template-columns:1fr;gap:11px;padding:22px 0}.status{grid-row:1}body{padding:24px 6vw}.tools{margin-top:14px}input{width:100%}}
+</style>
+</head>
+<body>
+<main>
+<div class="meta"><div class="brand"><b>Spotify</b> &nbsp; / &nbsp; SoundCloud</div><div>Последний поиск · {{date}}</div></div>
+<header>
+<h1>Недоступные треки</h1>
+<nav aria-label="Файлы"><a href="Ссылки.txt">Ссылки в TXT</a> · <a href="Soundiiz.csv" download>CSV для Soundiiz</a> · <a href="Загрузки.html">Скачанные файлы ↗</a> · <a href="Другие источники.html">Поиск вне SoundCloud ↗</a></nav>
+</header>
+<p>Из «Любимых треков» и своих плейлистов. Повторы, исключения и найденные в папке music записи пропущены.</p>
+<p>Сверка по названиям, исполнителям и длительности. Звук не сравнивался. Кнопка «Открыть» ведёт на страницу трека. Подтверждённые вами треки автоматически сохраняются в папку music/SoundCloud/Downloads; ход загрузки — в разделе «Скачанные файлы».</p>
+{{extras}}
+<section class="tools" aria-label="Отбор записей">
+<nav aria-label="Совпадения">
+<button data-filter="all" aria-pressed="true">Все<b>{{all}}</b></button>
+<button data-filter="confirmed" aria-pressed="false">Подтверждено вами<b>{{confirmed}}</b></button>
+<button data-filter="close" aria-pressed="false">Совпадают данные<b>{{close}}</b></button>
+<button data-filter="maybe" aria-pressed="false">Проверить<b>{{maybe}}</b></button>
+<button data-filter="other" aria-pressed="false">Другие версии<b>{{other}}</b></button>
+<button data-filter="missing" aria-pressed="false">Не найдены<b>{{missing}}</b></button>
+<button data-filter="download" aria-pressed="false">Скачивание включено<b>{{download}}</b></button>
+</nav>
+<input type="search" id="search" placeholder="Трек или исполнитель" aria-label="Поиск по списку">
+</section>
+<div class="caption" id="count" aria-live="polite">Показано {{all}} из {{all}}</div>
+<section id="rows" aria-label="Треки">
+{{rows}}
+</section>
+<footer>Список обновляется вместе с отчётом Spotify. Чтобы увидеть изменения на уже открытой странице, нажмите F5.</footer>
+</main>
+<script>
+const filters = [...document.querySelectorAll('button[data-filter]')];
+const entries = [...document.querySelectorAll('article')];
+const input = document.getElementById('search');
+const fold = s => s.normalize('NFKC').toLowerCase().replaceAll('ё', 'е');
+let filter = 'all';
+function redraw() {
+  const words = fold(input.value).trim().split(/\s+/);
+  let total = 0;
+  for (const row of entries) {
+    const accept = filter === 'all' || row.dataset.kind === filter ||
+      (filter === 'download' && row.dataset.download === '1');
+    const text = fold(row.textContent);
+    row.hidden = !(accept && words.every(w => text.includes(w)));
+    if (!row.hidden) total++;
+  }
+  document.getElementById('count').textContent = 'Показано ' + total + ' из ' + entries.length;
+}
+for (const button of filters) button.addEventListener('click', () => {
+  filter = button.dataset.filter;
+  for (const other of filters) other.setAttribute('aria-pressed', String(other === button));
+  redraw();
+});
+input.addEventListener('input', redraw);
+</script>
+</body>
+</html>
