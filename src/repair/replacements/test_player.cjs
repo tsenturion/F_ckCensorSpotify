@@ -20,9 +20,10 @@ function fixture(mixAudio=async()=>new ArrayBuffer(16)){
  const S={Platform:{PlayerAPI:api},Player:{origin:api},ContextMenu:{Item,SubMenu:Item},showNotification:m=>notifications.push(m)};
  const nodes=new Map();
  function element(){
-  return {isConnected:false,dataset:{},style:{setProperty(){}},setAttribute(key,v){this[key]=v},
-   classList:{add(){},remove(){},toggle(){},contains(){return false}},
-   append(el){el.isConnected=true},remove(){this.isConnected=false},closest:()=>null,querySelectorAll:()=>[],querySelector(selector){
+ return {isConnected:false,dataset:{},style:{setProperty(){}},setAttribute(key,v){this[key]=v},
+  classList:{add(){},remove(){},toggle(){},contains(){return false}},
+  append(el){el.isConnected=true},remove(){this.isConnected=false},closest:()=>null,focus(){},blur(){},setSelectionRange(){},
+  querySelectorAll:()=>[],querySelector(selector){
     if(!nodes.has(selector))nodes.set(selector,element());
     return nodes.get(selector)
    }}
@@ -33,7 +34,7 @@ function fixture(mixAudio=async()=>new ArrayBuffer(16)){
   fetch:async(url,opt)=>{
    const op=url.split('/').pop(),body=JSON.parse(opt.body);calls.push([op,body]);
    if(op==='audio')throw Error('Тестовый отказ');
-    if(op==='mixAudio')return {ok:true,arrayBuffer:()=>mixAudio(body.id)};
+   if(op==='mixAudio'||op==='listenAudio')return {ok:true,arrayBuffer:()=>mixAudio(body.id)};
    const data=op==='mark'?{version:2,rows:[{...track,marked:true,uri:body.uri,mark:body.ms}]}:
     op==='approve'?{version:3,rows:[{...track,uri:body.uri,title:body.track.title,artist:body.track.artist,
      marked:true,status:'approved',chosen:'file:full',approved:body.id,bookmark:body.id,
@@ -48,6 +49,8 @@ function fixture(mixAudio=async()=>new ArrayBuffer(16)){
   'window.tests={click:handleReplacementAction,preview:togglePreview,update,registerMenu,sync,renderPanel,',
   'replacementChoice,reportPlayback,orderedFiles,mix,mixTracks,shuffleMix,mixPlaylist,updateMixQueue,',
   'room,mixBar,engineTick,syncMixControls,initMix(ctx){audioContext=ctx;engine.ready=true;mix.active=true},',
+  'showRoom,showList(rows,scope="all",query=""){mix.active=false;room.isConnected=true;state.rows=rows;',
+  'known=new Map(rows.map(t=>[t.uri,t]));tab=scope;filter=query;selected="";showRoom(false)},',
   'setRow(t){selected=t.uri;known.set(t.uri,t)},getJob:()=>job,row:()=>selectedRow()};'
  ].join('\n'));
  vm.runInNewContext(code,context);
@@ -151,6 +154,49 @@ test('Рекомендации показывают следующую запи�
  await x.click('mix:previous');assert.equal(x.m.session.track.id,'2');
  assert.equal(x.m.selected,'1')
 });
+test('Замены запускают только доступные записи вкладки и поиска, пауза сохраняет позицию',async()=>{
+ const x=mixFixture();
+ const row={...track,chosen:'file:1',status:'done'},second={...row,uri:uri('B'),title:'Трек 2'};
+ x.showList([track,{...row,uri:uri('C'),title:'Ещё'},row,{...row,uri:uri('D'),blocked:true},
+  {...row,uri:uri('E'),variants:[]},second],'done','Трек');
+ assert.equal(x.nodes.get('.listen-start').disabled,false);
+ assert.equal((x.nodes.get('.entries').innerHTML.match(/entry-listen/g)||[]).length,2);
+ await x.click('listen');
+ const s=x.m.session;
+ assert.ok(s,JSON.stringify(x.calls));assert.equal(s.queue.length,2);
+ assert.equal(s.track.id,row.uri);
+ assert.equal(x.nodes.get('.listen-start')['aria-label'],'Пауза');
+ s.player.currentTime=5;await x.click('listen:'+row.uri);
+ assert.equal(s.player.paused,true);
+ await x.click('listenFull');assert.equal(s.player.currentTime,5);
+ x.sources.at(-1).onended();await new Promise(setImmediate);
+ assert.equal(x.row().uri,second.uri);assert.equal(x.m.session.index,1);
+ assert.deepEqual(x.calls.filter(([op])=>op==='listenAudio').map(c=>c[1].uri),[row.uri,second.uri]);
+ assert.ok(!x.calls.some(([op])=>['play','resume','select','playback','mixAudio','audio'].includes(op)));
+});
+test('Замены позволяют слушать другой вариант без подтверждения и пропускают недоступные файлы',async()=>{
+ const x=mixFixture(),local=track.variants[0],stored={kind:'fcensor',id:'fcensor:1',key:'k',version:'8',stored:true};
+ const row={...track,variants:[local,stored],chosen:local.id};
+ x.showList([row,{...track,uri:uri('B'),variants:[{...stored,stored:false}]}]);
+ await x.click('next');await x.click('listenFull');
+ assert.ok(x.m.session,JSON.stringify(x.calls));
+ assert.equal(x.m.session.track.replacement.id,stored.id);
+ assert.equal(x.m.session.track.replacement.version,'8');
+ assert.equal(x.m.session.queue.length,1);assert.equal(x.row().chosen,local.id);
+ assert.ok(!x.calls.some(([op])=>['select','playback','approve'].includes(op)));
+ await x.click('mix:stop');x.showList([{...row,variants:[{kind:'reference'}]}]);
+ assert.equal(x.nodes.get('.listen-start').disabled,true)
+});
+test('Замены и рекомендации не перезаписывают очередь друг друга при просмотре',async()=>{
+ const x=mixFixture();x.showList([track,{...track,uri:uri('B')}]);await x.click('listen');
+ x.m.active=true;x.updateMixQueue();x.syncMixControls();
+ assert.equal(x.m.session.queue.length,2);assert.equal(x.nodes.get('.mix-start')['aria-pressed'],'false');
+ await x.click('mix:forward');assert.equal(x.m.session.track.id,uri('B'));assert.equal(x.m.active,true);
+ x.room.querySelector('.mix-item.now').scrollIntoView=()=>{};
+ await x.click('mix:start');assert.equal(x.m.session.track.id,'2');
+ x.showList([track]);assert.equal(x.nodes.get('.listen-start')['aria-pressed'],'false');
+ await x.click('listen');assert.equal(x.m.session.track.id,track.uri)
+});
 test('Первое нажатие фиксирует 1:37, второе открывает тот же трек',async()=>{
  const x=fixture();
  await Promise.all([x.click('flag'),x.click('flag')]);
@@ -199,11 +245,17 @@ test('Короткий вариант начинается на 1:53 и возв
 test('Ограничение повторной проверки объясняется пользователю',async()=>{
  const x=fixture();await x.click('refresh');assert.match(x.notifications[0],/18 с/)
 });
-test('Панель показывает причину, действия и предупреждение о разнице длительности',()=>{
+test('Панель показывает версии, действия и предупреждение о разнице длительности',async()=>{
  const x=fixture();x.setRow({...track,record:{id:'1',unversioned:true},variants:[{...track.variants[0],review:true}]});
  x.renderPanel();const html=x.nodes.get('aside').innerHTML;
- for(const part of ['Свой файл','Другая запись','Только Spotify','Разница в длительности','без номера версии','1:53'])
+ for(const part of ['<span class="cut">Файл</span>','Все версии','Добавить свой файл',
+  'Разница в длительности','Найти ещё'])
   assert.ok(html.includes(part),part)
+ await x.click('panelActions');const actions=x.nodes.get('aside').innerHTML;
+ for(const part of ['Другая запись','Только Spotify','Отметить цензуру'])
+  assert.ok(actions.includes(part),part);
+ await x.click('panelDetails');const details=x.nodes.get('aside').innerHTML;
+ assert.ok(details.includes('без номера версии'));
 });
 const reference={...track,uri:uri('D'),title:'Ссылка',status:'compare',chosen:'',marked:true,
  variants:[{kind:'reference',key:'ref',id:'https://music.yandex.ru/track/109739732',ms:0,

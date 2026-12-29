@@ -348,6 +348,61 @@ def mix_variant(lib,rid):
     return dict(kind='fcensor',storage='github',bucket=bucket,track_id=rid,version=version)
 
 
+def checked_local(lib,target):
+    """Повторно проверяем привязку файла к медиатеке перед чтением."""
+    if not target or target not in lib.local or not safe_file(target):
+        raise ValueError('Файл недоступен')
+    info=target.stat()
+    if (info.st_mtime_ns,info.st_size)!=lib.local[target]['sig']:
+        LOCAL.set()
+        raise ValueError('Файл изменился')
+    return target
+
+
+def saved_replacement(data,variant):
+    """Ищем уже сохранённую версию записи. Адреса и пути из запроса не используются."""
+    rid,version=variant['track_id'],variant['version']
+    if not re.fullmatch(r'[0-9]{1,18}',rid) or not re.fullmatch(r'[A-Za-z0-9._-]{1,32}',version):
+        return None
+    folders=[]
+    if variant.get('storage')=='s3':
+        folders.append('s3')
+    record=registry.github_rows(data).get(rid,{})
+    if str(record.get('v'))==version and FC_BUCKET.fullmatch(record.get('bucket','')):
+        folders.append(record['bucket'])
+    for folder in folders:
+        path=CACHE/folder/(rid+'-'+version+'.audio')
+        try:
+            if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(CACHE.resolve()):
+                continue
+            info=path.stat()
+            changed=variant.get('changed')
+            if changed and info.st_mtime<datetime.fromisoformat(changed.replace('Z','+00:00')).timestamp():
+                continue
+            if info.st_size>4096:
+                return path
+        except (OSError,ValueError):
+            continue
+    return None
+
+
+def listen_audio(lib,body):
+    """Полное прослушивание без подтверждения, изменения статуса или загрузки из сети."""
+    with LOCK:
+        row=lib.catalog.get(body.get('uri'),{})
+        v=next((v for v in row.get('variants',()) if v['id']==body.get('id')
+                and v['key']==body.get('key') and v.get('version')==body.get('version')),None)
+        if not v or row.get('blocked') or v['kind'] not in ('local','fcensor'):
+            raise ValueError('Вариант изменился')
+        if v['kind']=='local':
+            target=checked_local(lib,next((p for p,f in lib.local.items() if f['id']==v['id']),None))
+        else:
+            target=saved_replacement(lib.idx.data,v)
+            if not target:
+                raise ValueError('Файл недоступен')
+    return render_audio(target,{},0)
+
+
 def mix_audio(lib,body):
     rid=body.get('id')
     if not isinstance(rid,str) or not re.fullmatch(r'[0-9]{1,18}',rid):
@@ -356,12 +411,7 @@ def mix_audio(lib,body):
     with LOCK:
         target=mix_files(lib).get(rid)
         if target is not None and target in lib.local:
-            if not safe_file(target):
-                raise ValueError('Файл недоступен')
-            info=target.stat()
-            if (info.st_mtime_ns,info.st_size)!=lib.local[target]['sig']:
-                LOCAL.set()
-                raise ValueError('Файл изменился')
+            checked_local(lib,target)
         if target is None:
             variant=mix_variant(lib,rid)
     if target is None:
@@ -553,6 +603,8 @@ class Library:
             for variant in variants:
                 if variant.get('kind')=='reference':
                     variant['full']=bool(reference_audio.full_kind(variant.get('id')))
+                elif variant.get('kind')=='fcensor':
+                    variant['stored']=saved_replacement(self.idx.data,variant) is not None
             variants.sort(key=lambda v: 0 if v['kind']=='fcensor' else 1 if v['kind']=='local' else 2)
             variants=[v for v in variants if v['key'] not in m.get('rejected',[])]
             chosen=next((v for v in variants if v['key']==preferred),None)
@@ -783,7 +835,10 @@ def watch_local(lib):
         try:
             found=files(lib.local)
             refs=legacy()
-            if first or found!=lib.local or refs!=lib.legacy:
+            with LOCK:
+                saved_changed=any(v.get('stored')!=(saved_replacement(lib.idx.data,v) is not None)
+                    for row in lib.rows for v in row['variants'] if v.get('kind')=='fcensor')
+            if first or found!=lib.local or refs!=lib.legacy or saved_changed:
                 with LOCK:
                     lib.local=found
                     lib.legacy=refs
@@ -852,12 +907,7 @@ def audio(lib,body):
         target=None
         if variant['kind']=='local':
             target=next((p for p,f in lib.local.items() if f['id']==variant['id']),None)
-            if not target or not safe_file(target):
-                raise ValueError('Файл недоступен')
-            info=target.stat()
-            if (info.st_mtime_ns,info.st_size)!=lib.local[target]['sig']:
-                LOCAL.set()
-                raise ValueError('Файл изменился')
+            checked_local(lib,target)
     pos=max(0,min(86400,int(body.get('start',0))/1000))
     if target is None:
         target=remote_file(variant)
@@ -1098,6 +1148,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
             body=json.loads(self.rfile.read(size))
             op=self.path.rsplit('/',1)[1]
+            if op=='listenAudio':
+                return self.respond(200,listen_audio(self.server.lib,body),'audio/mpeg')
             if op=='mixAudio':
                 return self.respond(200,mix_audio(self.server.lib,body),'audio/mpeg')
             if op=='audio':

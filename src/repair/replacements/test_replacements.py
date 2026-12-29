@@ -798,6 +798,49 @@ class LibraryTests(unittest.TestCase):
     def displayed_variants(self, uri):
         return self.lib.catalog[uri]['variants']
 
+    def test_listen_before_selection(self):
+        path=self.music/'111.mp3'
+        path.write_bytes(self.mp3.read_bytes())
+        self.lib.local[path]['sig']=(path.stat().st_mtime_ns,path.stat().st_size)
+        self.lib.rebuild()
+        row=self.row(URI1)
+        before=json.dumps(self.lib.marks,sort_keys=True)
+        local=next(v for v in row['variants'] if v['kind']=='local')
+        req=dict(uri=URI1,id=local['id'],key=local['key'])
+        with mock.patch.object(service,'remote_file',side_effect=AssertionError):
+            self.assertGreater(len(service.listen_audio(self.lib,req)),50000)
+            self.assertEqual(json.dumps(self.lib.marks,sort_keys=True),before)
+            self.assertFalse(row['chosen'])
+            with self.assertRaises(ValueError):
+                service.listen_audio(self.lib,dict(req,key='другой'))
+            path.write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                service.listen_audio(self.lib,req)
+            self.lib.action('block',{'uri':URI1})
+            with self.assertRaises(ValueError):
+                service.listen_audio(self.lib,req)
+
+    def test_listen_saved_version_only(self):
+        folder=service.CACHE/'FkCensorData_22'
+        folder.mkdir(parents=True)
+        path=folder/'111-7.audio'
+        path.write_bytes(self.mp3.read_bytes())
+        self.lib.rebuild()
+        v=next(v for v in self.row(URI1)['variants'] if v['kind']=='fcensor')
+        self.assertTrue(v['stored'])
+        req=dict(uri=URI1,id=v['id'],key=v['key'],version=v['version'])
+        with mock.patch.object(service,'remote_file',side_effect=AssertionError), \
+             mock.patch.object(service,'render_audio',return_value=b'fixture') as render:
+            self.assertEqual(service.listen_audio(self.lib,req),b'fixture')
+            render.assert_called_once_with(path,{},0)
+            with self.assertRaises(ValueError):
+                service.listen_audio(self.lib,dict(req,version='8'))
+            path.rename(folder/'111-8.audio')
+            with self.assertRaises(ValueError):
+                service.listen_audio(self.lib,req)
+            self.lib.rebuild()
+            self.assertFalse(next(v for v in self.row(URI1)['variants'] if v['kind']=='fcensor')['stored'])
+
     def test_audio_returns_mp3_for_clip_and_chosen_variant(self):
         with mock.patch.object(service, 'remote_file', return_value=self.mp3) as remote:
             clip = service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': True, 'start': 3000})
