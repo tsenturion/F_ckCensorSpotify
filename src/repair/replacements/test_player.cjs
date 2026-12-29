@@ -44,6 +44,7 @@ function fixture(){
   'S=window.Spicetify;engine.api=S.Platform.PlayerAPI;offline=false;',
   'openRoom=uri=>opened.push(uri);',
   'window.tests={click:handleReplacementAction,preview:togglePreview,update,registerMenu,sync,renderPanel,',
+  'replacementChoice,reportPlayback,',
   'setRow(t){selected=t.uri;known.set(t.uri,t)},getJob:()=>job,row:()=>selectedRow()};'
  ].join('\n'));
  vm.runInNewContext(code,context);
@@ -146,4 +147,19 @@ test('Ссылка на источник остаётся после выбор�
  assert.ok(html.includes('Сохранённая ссылка'));
  assert.ok(html.includes('data-rpl="openBookmark"'));
  assert.ok(html.includes(reference.bookmark));
+});
+const database={kind:'fcensor',key:'fcensor:1',id:'fcensor:1',ms:180000,source:'F_ckCensor'};
+test('Запись из базы звучит без явного выбора и не меняет статус',()=>{
+ const x=fixture();
+ x.setRow({...track,status:'warn',chosen:'',auto:database.id,record:{id:'1'},variants:[database]});
+ assert.equal(x.replacementChoice(track.uri).id,database.id);
+ x.reportPlayback(track.uri,database);
+ assert.equal(x.calls.filter(([op])=>op==='playback').length,0);
+ assert.equal(x.row().status,'warn');
+ assert.equal(x.row().chosen,'');
+});
+test('Ручной выбор остаётся важнее записи из базы',()=>{
+ const x=fixture();
+ x.setRow({...track,chosen:'file:1',auto:database.id,status:'done',variants:[track.variants[0],database]});
+ assert.equal(x.replacementChoice(track.uri).id,'file:1');
 });

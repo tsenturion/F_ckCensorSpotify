@@ -295,7 +295,7 @@ class Library:
             dismissed=m.get('ignore')==rid and bool(rid)
             if blocked:
                 rows.append(dict(t,marked=marked,mark=m.get('mark'),reason='Только Spotify',status='blocked',
-                                 record=None,variants=[],chosen='',updated=m.get('at',0),stale=False,
+                                 record=None,variants=[],chosen='',auto='',updated=m.get('at',0),stale=False,
                                  checked=m.get('checked',0),blocked=True))
                 self.catalog[uid]=rows[-1]
                 self.candidates[uid]=[]
@@ -368,6 +368,9 @@ class Library:
             stale=bool(preferred and not chosen)
             if not chosen and not marked and not t['playable'] and not stale:
                 chosen=next((v for v in variants if v['kind'] in ('fcensor','local') and not v.get('review')),None)
+            auto_variant=None
+            if not chosen and record:
+                auto_variant=next((v for v in variants if v['kind']=='fcensor'),None)
             error=''
             approved_ref=''
             if chosen:
@@ -393,6 +396,7 @@ class Library:
                 status='pending'
             row=dict(t,marked=marked,mark=m.get('mark'),reason=m.get('reason') or ('Возможна цензура' if t['playable'] else 'Недоступен'),
                      status=status,record=record,variants=variants,chosen=chosen['id'] if chosen else '',
+                     auto=auto_variant['id'] if auto_variant else '',
                      updated=m.get('at',0),stale=stale,bookmark=m.get('bookmark',''),checked=m.get('checked',0),
                      providers=m.get('providers',{}),retry=bool(m.get('retry')),error=error,rejected=bool(m.get('rejected')),
                      approved=approved_ref)
@@ -646,7 +650,7 @@ def audio(lib,body):
             raise ValueError()
         if not body.get('clip'):
             row=lib.catalog.get(uri,{})
-            if row.get('chosen')!=variant.get('id'):
+            if row.get('chosen')!=variant.get('id') and row.get('auto')!=variant.get('id'):
                 raise ValueError()
         target=None
         if variant['kind']=='local':

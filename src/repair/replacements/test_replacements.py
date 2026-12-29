@@ -527,6 +527,30 @@ class LibraryTests(unittest.TestCase):
         self.assertNotIn(url, [v['id'] for v in row['variants']])
         self.assertEqual(self.lib.marks[URI1]['bookmark'], url)
 
+    def test_database_record_is_default_playback_without_status_change(self):
+        row = self.row(URI3)
+        self.assertEqual(row['status'], 'warn')
+        self.assertFalse(row['chosen'])
+        self.assertEqual(row['auto'], 'fcensor:111@7|FkCensorData_22|')
+        with mock.patch.object(service, 'remote_file', return_value=self.mp3) as remote:
+            data = service.audio(self.lib, {'uri': URI3, 'id': row['auto'], 'clip': False, 'start': 0})
+        remote.assert_called_once()
+        self.assertGreater(len(data), 50000)
+        self.assertEqual(self.row(URI3)['status'], 'warn')
+        self.assertFalse(self.row(URI3)['chosen'])
+        self.assertNotIn(URI3, self.lib.marks)
+        service.command(self.lib, 'playback', {'uri': URI3, 'key': row['auto']})
+        self.assertEqual(self.row(URI3)['status'], 'warn')
+        self.assertNotIn(URI3, self.lib.marks)
+
+    def test_rejected_database_record_is_not_auto_played(self):
+        auto = self.row(URI1)['auto']
+        self.lib.action('reject', {'uri': URI1, 'id': auto})
+        row = self.row(URI1)
+        self.assertEqual(row['auto'], '')
+        self.assertFalse(row['chosen'])
+        self.assertEqual(row['status'], 'compare')
+
     def test_full_kind_excludes_cards_without_full_audio(self):
         self.assertEqual(reference_audio.full_kind('https://music.yandex.ru/album/1/track/2'), 'yandex')
         self.assertEqual(reference_audio.full_kind('https://soundcloud.com/test/full'), 'soundcloud')
@@ -587,11 +611,12 @@ class LibraryTests(unittest.TestCase):
     def displayed_variants(self, uri):
         return self.lib.catalog[uri]['variants']
 
-    def test_audio_requires_selection_and_returns_mp3_for_clip_and_full(self):
+    def test_audio_returns_mp3_for_clip_and_chosen_variant(self):
         with mock.patch.object(service, 'remote_file', return_value=self.mp3) as remote:
             clip = service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': True, 'start': 3000})
             self.assertTrue(clip.startswith((b'ID3', b'\xff\xfb', b'\xff\xf3')))
             self.assertGreater(len(clip), 1000)
+            self.lib.action('select', {'uri': URI1, 'id': 'file:test-local'})
             with self.assertRaises(ValueError):
                 service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': False, 'start': 0})
             self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|'})

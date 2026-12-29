@@ -342,7 +342,7 @@ function decorate(){
   const kind=t&&!t.blocked?((t.status==='done'||t.status==='approved')?'done':(t.record||t.marked)?'risk':'none'):'none';
   title.classList.toggle('rpl-done',kind==='done');
   title.classList.toggle('rpl-risk',kind==='risk');
-  const ready=!!t?.chosen;
+  const ready=!!t&&!t.blocked&&(!!t.chosen||(!t.playable&&!!t.auto));
   row.classList.toggle('rpl-row-playable',ready);
   if(ready){
    const play=row.querySelector('.main-trackList-rowImagePlayButton,[data-testid="play-button"]');
@@ -516,7 +516,7 @@ function renderPanel(){
  let controls='',note='';
  if(t.status==='warn'){
   controls=btn('markSelected',icon('flag',15)+'Отметить и найти оригинал','primary')+btn('dismissSelected','Здесь всё нормально','bare');
-  note='Запись есть в базе замен для Яндекс Музыки. Версия Spotify может отличаться.'
+  note=t.auto?'Версия из базы F_ckCensor уже используется для воспроизведения. Отметь трек, чтобы сравнить версии и сохранить выбор.':'Запись есть в базе замен для Яндекс Музыки. Версия Spotify может отличаться.'
  }else if(!v){
   controls='';
   note=state.active===t.uri?'Проверяю источники…':'Пока нет подходящей версии. Поиск повторится автоматически.'
@@ -575,7 +575,7 @@ el.innerHTML='<div class="row panelHead">'+small('list','left','К списку'
    (t.rejected?btn('restore','Вернуть отклонённые','bare'):'')+'</div>':'')+'</div>'
 }
 
-/* ---------- Playback of the selected replacement ---------- */
+/* ---------- Playback of the chosen or automatic database replacement ---------- */
 // The muted-Spotify state/seek bridge is adapted from Tether00/spicetify-my-version (MIT):
 // https://github.com/Tether00/spicetify-my-version
 const playableVariant=v=>!!v&&(v.kind==='local'||v.kind==='fcensor');
@@ -584,7 +584,9 @@ function replacementChoice(uri){
  const t=known.get(uri);if(!t)return null;
  const v=variantById(t,t.chosen);
  if(t.blocked)return null;
- return playableVariant(v)?v:null;
+ if(playableVariant(v))return v;
+ const auto=t.auto?variantById(t,t.auto):null;
+ return playableVariant(auto)?auto:null;
 }
 let audioContext=null;
 function getAudioContext(){
@@ -697,7 +699,7 @@ function virtualItem(t,base){
    has_lyrics:'false',media_type:'audio','media.type':'audio',provider:'context',track_player:'audio'}};
 }
 function virtualDurationMs(){
- const t=virtual.track||{},v=variantById(t,t.chosen);
+ const t=virtual.track||{},v=replacementChoice(t.uri)||variantById(t,t.chosen);
  return Math.max(1,Number(audio&&engine.uri===virtual.uri?audio.duration*1000:0)||Number(v?.ms||t.record?.ms||t.ms)||0);
 }
 function virtualPositionMs(){
@@ -872,7 +874,9 @@ function engineSeek(t){
  if(engine.nativeSeekTo&&dur&&t*1000<dur-5000){engine.nativeSeekAt=Date.now();engine.nativeSeekTo(t*1000)}
 }
 function reportPlayback(uri,v,error=''){
- if(!error&&known.get(uri)?.status==='done')return;
+ const t=known.get(uri),chosen=t?.chosen?variantById(t,t.chosen):null;
+ if(!playableVariant(chosen)||chosen.key!==v.key)return;
+ if(!error&&t.status==='done')return;
  request('playback',{uri,key:v.key,error}).then(sync).catch(()=>{})
 }
 function explainAudio(e){
@@ -1349,8 +1353,8 @@ function directPlayTarget(event){
  const row=target.closest(ROW_SELECTOR),uri=row&&rowUri(row,target);
  if(!uri)return null;
  const t=known.get(uri);
- if(!t||t.playable||!t.chosen)return null;
- const v=chosenVariant(t);
+ if(!t||t.playable)return null;
+ const v=replacementChoice(uri);
  return playableVariant(v)?{t,v}:null;
 }
 let lastDirectPlay='',lastDirectAt=0;
@@ -1424,7 +1428,7 @@ try{
     side:!!$('#rpl-side'),room:room.isConnected,card:card.isConnected,tab,selected,variant,detail,
     current:current?.uri||'',currentTitle:current?.title||'',
     chosen:state.rows.filter(x=>x.chosen).length,
-    row:t?{uri:t.uri,title:t.title,status:t.status,chosen:t.chosen,stale:!!t.stale,mark:t.mark??null,
+    row:t?{uri:t.uri,title:t.title,status:t.status,chosen:t.chosen,auto:t.auto||'',stale:!!t.stale,mark:t.mark??null,
      variants:t.variants.map(v=>({kind:v.kind,id:v.id,source:v.source,ms:v.ms,key:v.key}))}:null,
     engine:{ready:engine.ready,uri:engine.uri,key:engine.key,bypass:engine.bypass,
      playing:!!audio&&!audio.paused,paused:audio?audio.paused:null,duration:audio?.duration||0,
