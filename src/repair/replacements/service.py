@@ -694,11 +694,11 @@ def approve_reference(lib,body):
         existing=None
         downloads=lib.marks.get(uid,{}).get('downloads',{})
         if isinstance(downloads,dict) and isinstance(downloads.get(ref_id),str):
-            candidate=(MUSIC/downloads[ref_id]).resolve()
+            candidate=MUSIC/downloads[ref_id]
             try:
                 entry=lib.local.get(candidate)
                 expected=int(item.get('ms') or 0)
-                if (candidate.is_relative_to(MUSIC.resolve()) and safe_file(candidate) and entry
+                if (safe_file(candidate) and entry
                         and (not expected or abs(entry['ms']-expected)<=max(4500,int(expected*.02)))):
                     existing=candidate
             except OSError:
@@ -736,9 +736,11 @@ def approve_reference(lib,body):
                 'Состояние трека изменилось во время загрузки. Файл сохранён в папке «Замены»; '
                 'выбери его через «Свой файл». Статус не изменён.')
         try:
-            path=Path(path).resolve()
-            if not safe_file(path) or not path.is_relative_to(MUSIC.resolve()):
+            resolved=Path(path).resolve()
+            if not safe_file(resolved) or not resolved.is_relative_to(MUSIC.resolve()):
                 raise reference_audio.ReferenceError('Полный файл сохранён вне папки music. Статус не изменён.')
+            rel=resolved.relative_to(MUSIC.resolve()).as_posix()
+            path=MUSIC/rel
             info=path.stat()
             sig=(info.st_mtime_ns,info.st_size)
             entry=lib.local.get(path)
@@ -749,7 +751,6 @@ def approve_reference(lib,body):
             if expected and abs(entry['ms']-expected)>max(4500,int(expected*.02)):
                 raise reference_audio.ReferenceError(
                     'Длительность полного файла не совпала с треком. Статус не изменён.')
-            rel=path.relative_to(MUSIC).as_posix()
             key='local:'+rel+'#'+str(info.st_mtime_ns)
             m=dict(mark)
             m.update(track=item,at=int(time.time()*1000))
