@@ -12,6 +12,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
+from itertools import combinations
 from datetime import datetime, timedelta
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -26,6 +28,8 @@ SC=ROOT.parent/'SoundCloud'
 MUSIC=Path.home()/'Desktop'/'music'
 STATE=ROOT/'marks.json'
 LIB=ROOT/'library.json'
+HIDDEN_MIX=ROOT/'recommendations-hidden.json'
+SAVED_MIX=ROOT/'recommendations-saved.json'
 LOGS=ROOT/'Logs'
 ORIGIN='https://xpui.app.spotify.com'
 PORT=49838
@@ -122,7 +126,8 @@ def files(previous):
                 if p in previous and previous[p]['sig']==suffix:
                     found[p]=previous[p]
                 else:
-                    found[p]=dict(probe(p),sig=suffix,id='file:'+secrets.token_hex(12))
+                    recent=max(info.st_mtime,getattr(info,'st_birthtime',info.st_ctime))
+                    found[p]=dict(probe(p),sig=suffix,id='file:'+secrets.token_hex(12),recent=recent)
             except Exception as exc:
                 log('Файл не прочитан. '+type(exc).__name__)
     return found
@@ -132,17 +137,30 @@ def valid_link(url):
     return h.scheme=='https' and h.hostname in {'soundcloud.com','music.apple.com','musicbrainz.org','music.yandex.ru','music.youtube.com','www.youtube.com','youtu.be','open.spotify.com'}
 
 def remote_file(variant):
-    """Аудио из хранилища F_ckCensor; ключ кэша включает версию файла."""
+    """Аудио из GitHub или S3-хранилища; ключ кэша включает версию файла."""
     bucket=str(variant.get('bucket') or '')
     track=str(variant.get('track_id') or '')
     version=str(variant.get('version') or '')
-    if not FC_BUCKET.fullmatch(bucket) or not track.isdecimal() or not re.fullmatch(r'[A-Za-z0-9._-]{1,32}',version):
+    if not track.isdecimal() or not re.fullmatch(r'[A-Za-z0-9._-]{1,32}',version):
         raise ValueError()
-    folder=CACHE/bucket
+    storage=str(variant.get('storage') or '')
+    if storage not in ('github','s3'):
+        storage='s3' if variant.get('catalog')=='s3' and not bucket else 'github'
+    if storage=='s3':
+        folder=CACHE/'s3'
+        key=('s3',track,version)
+        url=registry.S3+'tracks/'+track+'?v='+quote(version)
+        timeout=90
+    else:
+        if not FC_BUCKET.fullmatch(bucket):
+            raise ValueError()
+        folder=CACHE/bucket
+        key=(bucket,track,version)
+        url=f'https://raw.githubusercontent.com/fcensor-data/{bucket}/refs/heads/main/tracks/{track}?v={quote(version)}'
+        timeout=45
     target=folder/(track+'-'+version+'.audio')
     if target.is_file() and target.stat().st_size>4096:
         return target
-    key=(bucket,track,version)
     with REMOTE_GUARD:
         lock=REMOTE_LOCKS.setdefault(key,threading.Lock())
     with lock:
@@ -150,14 +168,13 @@ def remote_file(variant):
             return target
         folder.mkdir(parents=True,exist_ok=True)
         temp=folder/('.'+track+'-'+version+'-'+secrets.token_hex(4)+'.part')
-        url=f'https://raw.githubusercontent.com/fcensor-data/{bucket}/refs/heads/main/tracks/{track}?v={quote(version)}'
         total=0
         try:
             request=urllib.request.Request(url,headers={
                 'User-Agent':'SpotifyModRepair/1.6 (local audio replacement)',
                 'Cache-Control':'no-cache, max-age=0',
             })
-            with urllib.request.urlopen(request,timeout=45) as response, temp.open('wb') as output:
+            with urllib.request.urlopen(request,timeout=timeout) as response, temp.open('wb') as output:
                 while True:
                     chunk=response.read(128*1024)
                     if not chunk:
@@ -175,10 +192,10 @@ def remote_file(variant):
                         old.unlink()
                     except OSError:
                         pass
-            log('Аудио замены получено из хранилища F_ckCensor.')
+            log('Аудио замены получено из '+( 'S3' if storage=='s3' else 'хранилища F_ckCensor')+'.')
             return target
         except Exception as exc:
-            log('Хранилище F_ckCensor не отдало файл. '+type(exc).__name__)
+            log(('S3' if storage=='s3' else 'Хранилище F_ckCensor')+' не отдал файл. '+type(exc).__name__)
             raise ValueError() from exc
         finally:
             temp.unlink(missing_ok=True)
@@ -222,10 +239,175 @@ def loudness_gain(path):
         return 0.0
     return max(-12.0,min(6.0,TARGET_LUFS-lufs))
 
+def recommendations(lib):
+    """Частота артиста, затем знакомые пары и остальные участники записи."""
+    counts,pairs=Counter(),Counter()
+    examples={}
+    existing=set()
+    for t in lib.all.values():
+        key=identity(t)
+        if key in existing:
+            continue
+        existing.add(key)
+        artists=key[1]
+        counts.update(artists)
+        pairs.update(combinations(artists,2))
+        for artist in artists:
+            sample=examples.setdefault(artist,[])
+            if len(sample)<2:
+                sample.append({name:t.get(name,'') for name in ('artist','title','img')})
+    records=lib.idx.data.get('rows',{})
+    results=[]
+    # Идентификатор записи F_ckCensor уникален даже у одноимённых изданий.
+    for rid,t in records.items():
+        key=identity(t)
+        artists=key[1]
+        lead=max(artists,key=counts.__getitem__,default='')
+        common=max((pairs[p] for p in combinations(artists,2)),default=0)
+        total=sum(counts[a] for a in artists)
+        row=dict(id=rid,artist=t['artist'],title=t['title'],ms=t.get('ms',0),
+                 lead=lead,n=counts[lead],common=common)
+        results.append(((-counts[lead],-common,-total,lead,key[0],rid),row))
+    results.sort(key=lambda x:x[0])
+    source=lib.idx.data.get('catalogSource','github')
+    log(f'Рекомендации. Каталог {source}, записей {len(results)}.')
+    return dict(rows=[r for _,r in results],total=len(records),examples=examples,catalogSource=source)
+
+
+def mix_files(lib):
+    """Только уже имеющиеся файлы. Ни имён, ни путей из запроса не принимаем."""
+    records=lib.idx.data.get('rows',{})
+    result={}
+    # Имена в папке music могут состоять из ID записи либо из исполнителя и названия.
+    matches={}
+    for path,info in lib.local.items():
+        if path.stem in records:
+            result[path.stem]=path
+        elif info.get('artist') and info.get('title'):
+            matches.setdefault(identity(info),path)
+    if matches:
+        keys={key:[] for key in matches}
+        for rid,t in records.items():
+            token=identity(t)
+            if token in keys:
+                keys[token].append(rid)
+        for token,ids in keys.items():
+            if len(ids)==1:
+                result.setdefault(ids[0],matches[token])
+    # Сохранённые версии сверяем с актуальным номером и датой исправления.
+    github=registry.github_rows(lib.idx.data)
+    for bucket in {t.get('bucket','') for t in github.values()}:
+        if not FC_BUCKET.fullmatch(bucket):
+            continue
+        folder=CACHE/bucket
+        if not folder.is_dir() or not folder.resolve().is_relative_to(CACHE.resolve()):
+            continue
+        for path in folder.glob('*.audio'):
+            rid,_,version=path.stem.partition('-')
+            t=github.get(rid) if rid in records else None
+            if not t or t['bucket']!=bucket or str(t['v'])!=version or path.is_symlink():
+                continue
+            try:
+                info=path.stat()
+                changed=lib.idx.describe(rid,records[rid],{}).get('change')
+                if changed and info.st_mtime<datetime.fromisoformat(changed.replace('Z','+00:00')).timestamp():
+                    continue
+                if path.is_file() and info.st_size>4096:
+                    result.setdefault(rid,path)
+            except (OSError,ValueError):
+                continue
+    return result
+
+
+def mix_available(lib):
+    """Все записи активного каталога с пригодным для загрузки аудио."""
+    data=lib.idx.data
+    rows=data.get('rows',{})
+    if data.get('catalogSource')=='s3':
+        return set(rows)
+    return {key for key,item in rows.items()
+            if FC_BUCKET.fullmatch(str((item or {}).get('bucket') or ''))}
+
+
+def mix_variant(lib,rid):
+    """Вариант для загрузки рекомендации из активного каталога."""
+    if not isinstance(rid,str) or not re.fullmatch(r'[0-9]{1,18}',rid):
+        raise ValueError()
+    data=lib.idx.data
+    item=data.get('rows',{}).get(rid)
+    if not item:
+        raise ValueError()
+    version=str(item.get('v') or '1')
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,32}',version):
+        raise ValueError()
+    if data.get('catalogSource')=='s3':
+        return dict(kind='fcensor',storage='s3',catalog='s3',track_id=rid,version=version)
+    bucket=str(item.get('bucket') or '')
+    if not FC_BUCKET.fullmatch(bucket):
+        raise ValueError()
+    return dict(kind='fcensor',storage='github',bucket=bucket,track_id=rid,version=version)
+
+
+def mix_audio(lib,body):
+    rid=body.get('id')
+    if not isinstance(rid,str) or not re.fullmatch(r'[0-9]{1,18}',rid):
+        raise ValueError()
+    target=None
+    with LOCK:
+        target=mix_files(lib).get(rid)
+        if target is not None and target in lib.local:
+            if not safe_file(target):
+                raise ValueError('Файл недоступен')
+            info=target.stat()
+            if (info.st_mtime_ns,info.st_size)!=lib.local[target]['sig']:
+                LOCAL.set()
+                raise ValueError('Файл изменился')
+        if target is None:
+            variant=mix_variant(lib,rid)
+    if target is None:
+        target=remote_file(variant)
+    return render_audio(target,{},0)
+
+
+
+def mix_covers(lib,body):
+    # Справочные метаданные только для видимой страницы. Медиатеку не передаём.
+    ids=body.get('ids')
+    if not isinstance(ids,list) or not 1<=len(ids)<=32:
+        raise ValueError('Размер страницы')
+    with LOCK:
+        records=lib.idx.data.get('rows',{})
+        if not all(isinstance(k,str) and re.fullmatch(r'[0-9]{1,18}',k) and k in records for k in ids):
+            raise ValueError('Неизвестный номер записи')
+    # Внутренние ID каталога не являются номерами треков Яндекс Музыки.
+    ids=[k for k in ids if len(k)<=14]
+    if not ids:
+        return {}
+    url='https://api.music.yandex.net/tracks?track-ids='+','.join(ids)
+    result={}
+    try:
+        with urllib.request.urlopen(url,timeout=6) as response:
+            items=json.loads(response.read(2_000_000)).get('result',[])
+        for item in items:
+            if not isinstance(item,dict):
+                continue
+            k=str(item.get('id',''))
+            cover=item.get('coverUri') or ''
+            if k in ids and re.fullmatch(r'avatars\.yandex\.net/get-music-content/[\w./-]+/%%',cover):
+                result[k]=dict(cover='https://'+cover[:-2],ms=int(item.get('durationMs') or 0))
+    except (OSError,ValueError,TypeError) as e:
+        log('Рекомендации без обложек. '+type(e).__name__)
+    return result
+
+
 class Library:
     def __init__(self):
         self.idx=registry.Registry(load(registry.INDEX,{}))
         self.marks=load(STATE,{})
+        self.mix_hidden=set(load(HIDDEN_MIX,[]))
+        self.mix_saved=set(load(SAVED_MIX,[]))
+        self.mix_sources=None
+        self.mix_version=0
         self.all=load(LIB,{})
         self.local={}
         self.rows=[]
@@ -262,6 +444,11 @@ class Library:
         log(f'Проверена медиатека. Уникальных записей {len(self.all)}, совпадений с базой {len(self.notices)}.')
 
     def rebuild(self):
+        sources=(self.idx,self.all,self.local)
+        if self.mix_sources is None or any(a is not b for a,b in zip(sources,self.mix_sources)):
+            self.mix_sources=sources
+            self.mix_version=self.version+1
+            self.mix=None
         skip=ROOT.parent/'ignored-tracks.txt'
         ignored=MUTES | (set(skip.read_text(encoding='utf-8-sig').splitlines()) if skip.exists() else set())
         rows=[]
@@ -333,16 +520,21 @@ class Library:
                 key='local:'+relative+'#'+str(f['sig'][0])
                 variants.append(dict(source='Локальный файл',kind='local',title=f['title'],artist=f['artist'],
                     ms=f['ms'],id=f['id'],key=key,note=relative,repo=bool(by_id),review=review))
-            if record and record.get('bucket'):
+            if record and (record.get('bucket') or record.get('catalog')=='s3'):
                 details=self.idx.data.get('rows',{}).get(record['id'],{})
                 fid='fcensor:'+rid
+                catalog=record.get('catalog','')
+                storage='s3' if catalog=='s3' else 'github'
+                bucket='' if storage=='s3' else record.get('bucket','')
+                version=str(record.get('catalogVersion') if storage=='s3' and record.get('catalogVersion') else record['v'])
                 variants.append(dict(source='F_ckCensor',kind='fcensor',
                     title=details.get('title') or t['title'],artist=details.get('artist') or t['artist'],
                     ms=int(record.get('ms') or details.get('ms') or t['ms'] or 0),id=fid,key=fid,
                     review=bool(record.get('review') or record.get('change')),
-                    note='Запись из каталога F_ckCensor',repo=True,bucket=record['bucket'],
+                    note='Запись из каталога F_ckCensor',repo=True,bucket=bucket,
+                    catalog=catalog,storage=storage,
                     changed=record.get('change',''),
-                    track_id=str(record['id']),version=str(record['v'])))
+                    track_id=str(record['id']),version=version))
             for other in index.get(identity(t),[]):
                 if uid!=other['uri']:
                     link='https://open.spotify.com/track/'+other['uri'].split(':')[-1]
@@ -411,11 +603,12 @@ class Library:
 
     def snapshot(self):
         data=self.idx.data
-        return dict(version=self.version,rows=self.rows,checked=data.get('checked',0),failed=self.failed,
+        return dict(version=self.version,mixVersion=self.mix_version,rows=self.rows,checked=data.get('checked',0),failed=self.failed,
+            catalogSource=data.get('catalogSource','github'),
             sources=data.get('sources',{}),refreshing=self.refreshing,
             completed=self.completed,refreshError=self.refresh_error,
             active=self.active,count=len(data.get('rows',{})),size=len(self.all),local=len(self.local),
-            stores=len({x['bucket'] for x in data.get('rows',{}).values() if x['bucket']}))
+            stores=len({x['bucket'] for x in registry.github_rows(data).values() if x['bucket']}))
 
     def action(self,op,b):
         uid=b.get('uri','')
@@ -579,7 +772,8 @@ def refresh_index(lib):
 def watch_index(lib):
     while True:
         refresh_index(lib)
-        SYNC.wait(180 if lib.failed else registry.INTERVAL)
+        retry=lib.failed or lib.idx.data.get('sources',{}).get('s3',{}).get('error')
+        SYNC.wait(180 if retry else registry.INTERVAL)
 
 
 def watch_local(lib):
@@ -672,6 +866,9 @@ def audio(lib,body):
             stamp=datetime.fromisoformat(variant['changed'].replace('Z','+00:00'))
             if target.stat().st_mtime < stamp.timestamp():
                 raise ValueError('Локальная копия устарела. Выбери другой вариант или свой файл.')
+    return render_audio(target,body,pos)
+
+def render_audio(target,body,pos):
     gain=loudness_gain(target)
     cmd=[FFMPEG,'-nostdin','-v','error','-protocol_whitelist','file,pipe','-ss',str(pos),'-i',str(target),'-vn',
          '-af',f'volume={gain:.2f}dB,alimiter=limit=0.95:level=disabled']
@@ -752,7 +949,8 @@ def approve_reference(lib,body):
             sig=(info.st_mtime_ns,info.st_size)
             entry=lib.local.get(path)
             if not entry or entry.get('sig')!=sig:
-                entry=dict(probe(path),sig=sig,id='file:'+secrets.token_hex(12))
+                entry=dict(probe(path),sig=sig,id='file:'+secrets.token_hex(12),
+                           recent=max(info.st_mtime,getattr(info,'st_birthtime',info.st_ctime)))
                 lib.local[path]=entry
             expected=int(item.get('ms') or 0)
             if expected and abs(entry['ms']-expected)>max(4500,int(expected*.02)):
@@ -783,15 +981,38 @@ def approve_reference(lib,body):
             raise reference_audio.ReferenceError('Не удалось сохранить полный файл. Статус не изменён.') from exc
 
 def command(lib,path,body):
+    if path=='mixCovers':
+        return mix_covers(lib,body)
     if path=='approve':
         return approve_reference(lib,body)
     with LOCK:
+        if path=='recommendations':
+            if lib.mix is None:
+                lib.mix=recommendations(lib)
+            return dict(lib.mix,hidden=sorted(lib.mix_hidden),saved=sorted(lib.mix_saved),
+                        available=sorted(mix_available(lib)),version=lib.mix_version)
+        if path in ('mixHide','mixSave'):
+            key=body['id']
+            save=path=='mixSave'
+            field='saved' if save else 'hidden'
+            on=body.get('save' if save else 'hide')
+            if key not in lib.idx.data.get('rows',{}) or type(on) is not bool:
+                raise ValueError('Нет такой рекомендации')
+            updated=(lib.mix_saved if save else lib.mix_hidden).copy()
+            (updated.add if on else updated.discard)(key)
+            store(SAVED_MIX if save else HIDDEN_MIX,sorted(updated))
+            if save:
+                lib.mix_saved=updated
+            else:
+                lib.mix_hidden=updated
+            log(f'Рекомендации. Избранных {len(lib.mix_saved)}, скрытых {len(lib.mix_hidden)}.')
+            return {field:sorted(updated)}
         if path=='library':
             lib.publish(body['tracks'])
             WAKE.set()
         elif path=='files':
             return {'files':[dict(id=f['id'],title=f['title'],artist=f['artist'],ms=f['ms'],
-                                  name=p.relative_to(MUSIC).as_posix()) for p,f in lib.local.items()]}
+                                  recent=f.get('recent',0),name=p.relative_to(MUSIC).as_posix()) for p,f in lib.local.items()]}
         elif path=='playback':
             uid=body.get('uri')
             row=lib.catalog.get(uid,{})
@@ -877,6 +1098,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
             body=json.loads(self.rfile.read(size))
             op=self.path.rsplit('/',1)[1]
+            if op=='mixAudio':
+                return self.respond(200,mix_audio(self.server.lib,body),'audio/mpeg')
             if op=='audio':
                 return self.respond(200,audio(self.server.lib,body),'audio/mpeg')
             data=command(self.server.lib,op,body)

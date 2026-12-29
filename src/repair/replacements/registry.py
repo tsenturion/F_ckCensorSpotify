@@ -1,4 +1,4 @@
-"""Локальный указатель замен. Из внешней базы читаются только описания и версии."""
+"""Локальный указатель замен. Внешний каталог даёт описания, версии и адреса аудио."""
 import html
 import json
 import re
@@ -12,6 +12,7 @@ from datetime import datetime
 ROOT = Path(__file__).resolve().parent
 INDEX = ROOT / 'registry.json'
 BASE = 'https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/'
+S3 = 'https://s3.spb.sprinthost.ru/s3-1030490/'
 REPOS = 'https://api.github.com/users/fcensor-data/repos?per_page=100&sort=pushed'
 MATCHES = 'https://raw.githubusercontent.com/Kochan29k/spotify-anticensor-addons/main/data/spotify-matches.json'
 INTERVAL = 600
@@ -42,7 +43,8 @@ def fetch(url, etag=None):
     if etag:
         headers['If-None-Match'] = etag
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers),timeout=14) as r:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
+                                    timeout=7 if url.startswith(S3) else 14) as r:
             data = r.read(4_000_001)
             if len(data)>4_000_000:
                 raise ValueError('Ответ слишком большой')
@@ -52,35 +54,41 @@ def fetch(url, etag=None):
             return None, etag
         raise
 
-def parse(raw, table):
+def parse(raw, table, *, s3=False):
     names = {}
     for row in table.split('## Подменяемые альбомы',1)[0].splitlines():
         item = re.search(r'\[((?:\\.|[^\]\\])+)\]\(https://music\.yandex\.ru/track/(\d+)\)',row)
         if not item:
             continue
-        artists = re.findall(r'\[([^\]]+)\]\(https://music\.yandex\.ru/artist/\d+\)',row)
+        artists = re.findall(r'\[((?:\\.|[^\]\\])+)\]\(https://music\.yandex\.ru/artist/\d+\)',row)
         if artists:
             names[item[2]] = (item[1], ', '.join(artists))
     tracks = {}
     for source in raw['sources']:
         details = source.get('tracks',{})
         for group in source.get('tracksStorages',[]):
-            bucket = re.search(r'fcensor-data/([a-zA-Z0-9._-]+)/',group.get('urlTemplate',''))
+            template = group.get('urlTemplate','')
+            if s3 and not template.startswith(S3):
+                raise ValueError('Неполный каталог S3 или постороннее хранилище')
+            bucket = None if s3 else re.search(r'fcensor-data/([a-zA-Z0-9._-]+)/',template)
             for slot in group.get('trackIds',[]):
                 info = slot if isinstance(slot,dict) else {'id':slot}
                 key = str(info.get('id',''))
-                if not key.isdecimal():
-                    continue
+                if not re.fullmatch(r'[0-9]{1,18}',key) or key in tracks:
+                    raise ValueError('Неполный каталог или повтор ID')
                 meta = details.get(key,{})
                 title, artist = names.get(key,('',''))
                 title = title or meta.get('title','')
                 artist = artist or ', '.join(a.get('name','') for a in meta.get('artists',[]))
-                if not title or not artist:
+                if not title.strip() or not artist.strip():
                     continue
+                version = str(info.get('v') or '1')
+                if not re.fullmatch(r'[A-Za-z0-9._-]{1,32}',version):
+                    raise ValueError('Неполный каталог версий')
                 tracks[key] = dict(title=html.unescape(title.replace('\\',''))[:300],
                     artist=html.unescape(artist.replace('\\',''))[:500],
                     ms=int(info.get('durationMs') or meta.get('durationMs') or 0),
-                    v=str(info.get('v') or '1')[:32],bucket=bucket[1] if bucket else '',
+                    v=version,bucket=bucket[1] if bucket else '',
                     versioned=bool(info.get('v')))
     if not tracks:
         raise ValueError('Не найдены названия записей')
@@ -131,12 +139,45 @@ def changes(before, after):
                 changed=sum(before[k] != after[k] for k in before.keys() & after.keys()))
 
 
+def github_rows(data):
+    """Версии и привязки GitHub не зависят от того, чей каталог показан сейчас."""
+    if data.get('catalogSource') == 's3':
+        return data.get('githubRows', {})
+    return data.get('rows', {})
+
+
+def read_catalog(base, previous, etags, force=False, prior_count=0):
+    """Два файла одного источника принимаются вместе, со своими ETag."""
+    s3 = base == S3
+    names = ('s3List','s3Table') if s3 else ('list','table')
+    tags = {} if force or not previous else etags
+    data, tag_list = fetch(base+'list_v2.json', tags.get(names[0]))
+    table, tag_table = fetch(base+'README.md', tags.get(names[1]))
+    if data is None and table is None and previous and all(tags.get(k) for k in names):
+        return previous
+    if data is None:
+        data, tag_list = fetch(base+'list_v2.json')
+    if table is None:
+        table, tag_table = fetch(base+'README.md')
+    proposed = parse(json.loads(data), table, s3=s3)
+    if len(proposed) < max(len(previous),prior_count)*.8:
+        raise ValueError('Подозрительно короткая таблица')
+    if any((not s3 and not re.fullmatch(r'FkCensorData(?:_\d+)?', x['bucket']))
+           or not 0 <= x['ms'] <= 86400000 for x in proposed.values()):
+        raise ValueError('Неполный каталог версий')
+    etags[names[0]],etags[names[1]] = tag_list,tag_table
+    return proposed
+
+
 def refresh(old, log, watched=()):
     """Публикуем только проверенные снимки. Список и таблица названий образуют одну пару."""
     now = int(time.time())
     etags = dict(old.get('etags', {}))
     sources = {}
     rows = old.get('rows', {})
+    previous_source = old.get('catalogSource','github')
+    github = github_rows(old)
+    prior_s3 = rows if previous_source == 's3' else {}
     exact = old.get('exact', {})
     repos = old.get('repos', {})
     def report(name, error='', **stats):
@@ -144,8 +185,8 @@ def refresh(old, log, watched=()):
         sources[name] = dict(checked=previous.get('checked', 0) if error else now,
                              error=error, **stats)
         if error:
-            names={'catalog':'Каталог','repos':'Хранилища','matches':'Точные ID','history':'Даты записей'}
-            log(f'{names[name]}. {error}. Сохранены предыдущие данные.')
+            names={'catalog':'Каталог GitHub','s3':'Каталог S3','repos':'Хранилища','matches':'Точные ID','history':'Даты записей'}
+            log(f'{names[name]}. {error}.')
     def independent(name, url, previous, parser):
         try:
             # При первом переходе на проверяемые снимки старый ETag мог относиться к бракованным данным.
@@ -158,41 +199,42 @@ def refresh(old, log, watched=()):
         except Exception as e:
             report(name, error_text(e), count=len(previous))
             return previous
+    # Не сравниваем размер резервной таблицы с размером основного каталога.
+    last_s3_count = old.get('sources',{}).get('s3',{}).get('count',len(prior_s3))
+    try:
+        primary = read_catalog(S3,prior_s3,etags,prior_count=last_s3_count or len(github))
+        report('s3',count=len(primary),**changes(prior_s3,primary))
+    except Exception as e:
+        primary = None
+        report('s3',error_text(e),count=last_s3_count)
     repos = independent('repos', REPOS, repos, parse_repos)
     changed = repos != old.get('repos', {})
-    force = changed or not rows or 'catalog' not in old.get('sources', {}) or bool(
+    force = changed or not github or 'catalog' not in old.get('sources', {}) or bool(
         old.get('sources', {}).get('catalog', {}).get('error'))
     try:
-        data, tag_list = fetch(BASE+'list_v2.json', None if force else etags.get('list'))
-        table, tag_table = fetch(BASE+'README.md', None if force else etags.get('table'))
-        if data is not None or table is not None or force:
-            if data is None:
-                data, tag_list = fetch(BASE+'list_v2.json')
-            if table is None:
-                table, tag_table = fetch(BASE+'README.md')
-            proposed = parse(json.loads(data), table)
-            if len(proposed) < len(rows)*.8:
-                raise ValueError('Подозрительно короткая таблица')
-            if any(not re.fullmatch(r'FkCensorData(?:_\d+)?', x['bucket'])
-                   or not re.fullmatch(r'[A-Za-z0-9._-]{1,32}', x['v'])
-                   or not 0 <= x['ms'] <= 86400000 for x in proposed.values()):
-                raise ValueError('Неполный каталог версий')
-            rows = proposed
+        proposed = read_catalog(BASE,github,etags,force)
         previous = {k:dict(r, versioned=r.get('versioned', r.get('v')!='1'))
-                    for k,r in old.get('rows', {}).items()}
-        report('catalog', count=len(rows), **changes(previous, rows))
-        etags.update(list=tag_list, table=tag_table)
+                    for k,r in github.items()}
+        github = proposed
+        report('catalog', count=len(github), **changes(previous, github))
     except Exception as e:
-        report('catalog', error_text(e), count=len(rows))
+        report('catalog', error_text(e), count=len(github))
+    if primary is not None:
+        active,rows='s3',primary
+    elif not sources['catalog']['error']:
+        active,rows='github',github
+    else:
+        active=previous_source
+        log('Оба каталога недоступны. Оставлен последний проверенный список.')
     exact = independent('matches', MATCHES, exact, parse_matches)
     # Запрашиваем только даты правок конкретных записей. Общая дата репозитория
     # определяет необходимость проверки, но не отменяет выбор всей коллекции.
     history = dict(old.get('history', {}))
     changed_files = pending = calls = 0
     problem = ''
-    keys = sorted(set(watched) & rows.keys(),key=lambda k:(history.get(k,{}).get('attempt',0),k))
+    keys = sorted(set(watched) & github.keys(),key=lambda k:(history.get(k,{}).get('attempt',0),k))
     for key in keys:
-        item = rows[key]
+        item = github[key]
         bucket = item['bucket']
         pushed = repos.get(bucket)
         prev = history.get(key, {})
@@ -224,14 +266,18 @@ def refresh(old, log, watched=()):
     if keys:
         report('history', problem or (f'Ожидают проверки {pending}' if pending else ''),
                count=len(keys)-pending, pending=pending, changed=changed_files)
-    failed = any(src['error'] for src in sources.values())
+    failed = bool(sources['s3']['error'] and sources['catalog']['error']) or any(
+        s['error'] for k,s in sources.items() if k not in ('catalog','s3'))
     result = dict(checked=old.get('checked', 0) if failed else now,
                   attempted=now, sources=sources, repos=repos, rows=rows, etags=etags, exact=exact,
-                  history=history, failed=failed)
+                  history=history, failed=failed,catalogSource=active)
+    if active == 's3':
+        result['githubRows']=github
     store(INDEX, result)
     note = 'Неполная проверка' if failed else 'База замен проверена'
-    log(f'{note}. Записей {len(rows)}, точных ID {len(exact)}, изменений каталога '
-        f'{sources["catalog"].get("changed", 0)}, изменений записей {changed_files}.')
+    name = 'S3' if active=='s3' else 'GitHub'
+    log(f'{note}. Каталог {name}. Записей {len(rows)}, точных ID {len(exact)}, '
+        f'изменений записей GitHub {changed_files}.')
     return result
 
 
@@ -250,17 +296,21 @@ class Registry:
             self.titles.setdefault(song(r['title']),[]).append((k,r,credits(r['artist'])))
 
     def describe(self, key, item, track, exact=False):
-        bucket = item['bucket']
+        # У совпадающих ID сохраняем исходный ключ выбранного варианта GitHub.
+        storage = github_rows(self.data).get(key,item)
+        bucket = storage['bucket']
         pushed = self.data.get('repos', {}).get(bucket, '')
-        result = dict(id=key, v=item['v'], ms=item['ms'], bucket=bucket, updated=pushed)
+        result = dict(id=key, v=storage['v'], ms=item['ms'] or storage['ms'], bucket=bucket, updated=pushed)
+        if self.data.get('catalogSource')=='s3':
+            result.update(catalog='s3',catalogVersion=item['v'],catalogVersioned=item.get('versioned',False))
         if exact:
             result['exact'] = True
         if track.get('ms') and item['ms'] and abs(track['ms']-item['ms']) > 4500:
             result['review'] = True
-        if not item.get('versioned', item['v'] != '1'):
+        if not storage.get('versioned', storage['v'] != '1'):
             result['unversioned'] = True
         hist = self.data.get('history', {}).get(key, {})
-        if hist.get('modified') and hist.get('bucket') == bucket and hist.get('v') == item['v']:
+        if hist.get('modified') and hist.get('bucket') == bucket and hist.get('v') == storage['v']:
             result['modified'] = hist['modified']
             if hist.get('change'):
                 result['change'] = hist['change']

@@ -53,7 +53,12 @@ let job=null,serial=0,audio=null,lastClientError='',requestedRefresh=null,lookup
 const saving=new Set();
 const approving=new Set();
 let menu=null;
-const sourceNames={catalog:'Список и названия',repos:'Репозитории',matches:'Привязки Spotify',history:'Даты записей'};
+const sourceNames={s3:'Каталог S3',catalog:'Каталог GitHub',repos:'Репозитории GitHub',matches:'Привязки Spotify',history:'Даты записей GitHub'};
+const catalogName=source=>source==='s3'?'S3':'GitHub';
+function catalogVersion(record){
+ const versioned=record.catalog==='s3'?record.catalogVersioned:!record.unversioned;
+ return versioned?'версия '+(record.catalogVersion||record.v):'без номера версии'
+}
 const statuses={all:'Все',compare:'Сравнить',pending:'В поиске',warn:'В базе',unverified:'Проверить',approved:'Подходит',done:'Готово',blocked:'Исключены'};
 const statIcons={compare:'bars',pending:'clock',warn:'flag',unverified:'clock',approved:'tick',done:'tick',blocked:'close'};
 const valid=u=>/^spotify:track:[A-Za-z0-9]{22}$/.test(u||'');
@@ -93,7 +98,7 @@ function sync(data){
   requestedRefresh=null;
   const trouble=Object.entries(state.sources||{}).filter(([,v])=>v.error).map(([k,v])=>sourceNames[k]+' · '+v.error);
   if(state.failed)warn('Проверка неполная. '+(state.refreshError||trouble.join(', ')));
-  else info('Проверка завершена · '+state.count+' записей')
+  else info('Проверка завершена · '+catalogName(state.catalogSource)+' · '+state.count+' записей')
  }
  knownByKey=new Map();knownByTitle=new Map();
  for(const [uri,t] of known){
@@ -167,7 +172,8 @@ async function mutate(op,t,body={}){
   if(op==='allow'||op==='bind'){hidden='';notice=null;lookupVersion=-1}
   if(op==='mark'){hidden='';selected=t.uri;variant=0;tab='all';filter='';openFiles=null;detail=true}
   if(['select','bind','allow','block','reset','clear','reject'].includes(op)&&selected===t.uri){
-   tab='all';variant=0
+   if(op!=='bind')tab='all';
+   variant=0
   }
  sync(data);return true
  }catch(e){warn('Действие не сохранено. '+(e.message||'Нет подключения к SpotifyModRepair'));diag('Ошибка действия '+op+' '+e.name);return false}
@@ -242,12 +248,32 @@ async function setBlocked(uri,on){
   if(await mutate(on?'block':'allow',t))info(on?'Для трека оставлен только Spotify':'Замены снова разрешены')
  }catch{warn('Не удалось получить название трека.')}
 }
+function orderedFiles(track,files){
+ const normalizeTitle=s=>mixKey(String(s||'').replace(/\s*[\[(](?:feat\.?|ft\.?|prod\.?)\s[^)\]]+[\])]/gi,''));
+ const artists=s=>String(s||'').split(/,|;| & | feat\.? | ft\.? | × /i).map(mixKey).filter(Boolean);
+ const title=normalizeTitle(track.title),names=artists(track.artist);
+ const score=f=>{
+  const file=normalizeTitle(f.name.split('/').pop().replace(/\.[^.]+$/,''));
+  const who=artists(f.artist);
+  const contains=s=>s&&(' '+file+' ').includes(' '+s+' ');
+  const match=names.some(a=>who.includes(a)||contains(a));
+  const name=title&&normalizeTitle(f.title)===title?4:contains(title)?2:0;
+  return name+(match?1:0)
+ };
+ return files.map(f=>({f,score:score(f)})).sort((a,b)=>b.score-a.score||
+  (b.f.recent||0)-(a.f.recent||0)||mixCollator.compare(a.f.name,b.f.name)).map(item=>item.f)
+}
 async function chooseFile(uri){
  if(!valid(uri))return;
  try{
+  const inside=room.isConnected&&!mix.active&&selected===uri;
   const [track,data]=await Promise.all([locate(uri),request('files')]);
-  openRoom(uri);
-  openFiles={track,files:data.files,query:''};renderPanel();$('aside input',room)?.focus()
+  if(inside){
+   if(!room.isConnected||mix.active||selected!==uri)return;
+   detail=true;position()
+  }else openRoom(uri);
+  openFiles={track,files:orderedFiles(track,data.files),query:''};
+  renderPanel();$('aside',room).scrollTop=0;$('aside input',room)?.focus()
  }catch{warn('Не удалось получить список файлов из папки music.')}
 }
 function filePanel(el){
@@ -323,13 +349,13 @@ function showCard(force=false){
   }
  }else if(!card.isConnected)document.body.append(card);
  const marked=row?.marked,done=row?.status==='done',approved=row?.status==='approved',ready=row?.variants?.length;
- const key=[current.uri,marked,done,approved,ready,rec?.v,rec?.modified,rec?.review,row?.status,row?.mark,row?.stale,state.active].join('|');
+ const key=[current.uri,marked,done,approved,ready,rec?.catalog,rec?.catalogVersion,rec?.v,rec?.modified,rec?.review,row?.status,row?.mark,row?.stale,state.active].join('|');
  if(card.dataset.key!==key){
   card.dataset.key=key;card.classList.toggle('is-marked',!!marked);
   const title=approved?'Подходит':done?'Выбрано':row?.status==='unverified'?'Проверь звук':row?.stale?'Есть изменения':marked?'Отмечено':'Возможна цензура';
   const reason=approved?'Полный файл скачан и выбран':marked?(done?'Сохранено в «Заменах»':ready?'Найдено вариантов · '+ready:'Поиск других версий'):rec?.review?'Длительность отличается':'Есть в базе F_ckCensor';
   card.innerHTML='<div class="row"><span class="tint">'+icon(marked?'tick':'flag',16,!marked)+'</span><span class="title cut">'+title+'</span>'+(marked?btn('unmark','Отменить','bare push'):small('dismiss','close','Скрыть до обновления версии','push'))+'</div>'+
-    '<div class="source cut" title="'+text(rec?'Список замен F_ckCensor · '+rec.bucket+(rec.unversioned?' · без номера версии':' · версия '+rec.v):'')+'">'+reason+'</div>'+
+    '<div class="source cut" title="'+text(rec?'F_ckCensor · '+catalogName(rec.catalog)+' · '+catalogVersion(rec):'')+'">'+reason+'</div>'+
     '<div class="row"><time class="tint"></time><span class="miniTrack grow"><i></i></span>'+btn(marked?'goto':'mark',icon(marked?'bars':'search',15)+(marked?(ready&&!done?'Сравнить версии':'К заменам'):'Найти оригинал'),'pill')+'</div>';
  }
  const at=row?.mark??Math.max(0,nativePosMs());
@@ -421,6 +447,7 @@ function position(){
  room.classList.toggle('detail',detail);room.classList.toggle('list',!detail)
 }
 function openRoom(uri){
+ mix.active=false;
  if(job)stopPreview(true);
  openFiles=null;
  if(uri){selected=uri;filter='';tab='all';variant=0}
@@ -429,6 +456,7 @@ function openRoom(uri){
  showRoom(false);status()
 }
 function closeRoom(){
+ mix.active=false;closeMixMenu();
  if(job)stopPreview(true);
  toast.remove();openFiles=null;room.remove();side.classList.remove('active');showCard()
 }
@@ -454,20 +482,26 @@ function sourceSummary(){
   (s.error?' · <span class="amber">'+text(s.error)+'</span>':' · в порядке')+
   '<br>Успешная проверка · '+(s.checked?date(s.checked):'ещё не было')+
   (s.added||s.removed?' · +'+s.added+' / −'+s.removed:'')+(s.changed?' · изменено '+s.changed:'')+'</div>').join('');
- const title=offline?'Нет связи со службой':state.refreshing?'Идёт проверка…':state.failed?'Проверка неполная':'Источники и обновления';
+ const active=state.catalogSource==='s3'?'S3':state.sources?.s3?.error?'GitHub (резерв)':'GitHub';
+ const title=offline?'Нет связи со службой':state.refreshing?'Идёт проверка…':(state.failed?'Проверка неполная':'Источники и обновления')+' · '+active+' · '+(state.count||0).toLocaleString('ru-RU');
  return '<details class="sources" '+(state.failed||$('.sources',room)?.open?'open':'')+'><summary>'+title+'</summary>'+
   text(state.refreshError||'')+sources+'</details>'
 }
 function showRoom(keep){
+ if(mix.active){
+  if(mix.version!==state.mixVersion&&!offline)loadMix();
+  return
+ }
+ room.classList.remove('mix','folded');
  const scroll=keep?$('section',room)?.scrollTop:0,aside=keep?$('aside',room)?.scrollTop:0;
  const input=$('section input',room),isTyping=input&&document.activeElement===input;
  const fileFocus=openFiles&&document.activeElement===$('aside input',room);
  const checked=state.checked?date(state.checked):'ожидает проверки';
- room.innerHTML='<section><div class="row head"><span class="tile">'+icon('flag',34)+'</span><div class="grow"><h1>Замены</h1><div class="hint">Отмеченные и недоступные треки</div></div>'+small('search','search','Поиск')+small('refresh','refresh','Проверить обновления базы')+small('exit','close','Закрыть замены')+'</div>'+
+ room.innerHTML='<section><div class="row head"><span class="tile">'+icon('flag',34)+'</span><div class="grow"><h1>Замены</h1><div class="hint">Отмеченные и недоступные треки</div></div>'+btn('mix:open',icon('spark',16)+'<span>Рекомендации</span>','chip on mix-open','Рекомендации')+small('search','search','Поиск')+small('refresh','refresh','Проверить обновления базы')+small('exit','close','Закрыть замены')+'</div>'+
  sourceSummary()+'<div class="row filters">'+Object.keys(statuses).map(k=>btn('tab:'+k,statuses[k]+' <b>'+(k==='all'?state.rows.length:state.rows.filter(t=>k==='warn'?t.record:t.status===k).length)+'</b>','chip '+(tab===k?'on':''))).join('')+'</div>'+
  '<input aria-label="Поиск по заменам" placeholder="Трек, исполнитель или альбом" value="'+text(filter)+'" '+(filter||isTyping?'':'hidden')+'>'+
  '<div class="grid columns"><span>Название</span><span class="reason">Причина</span><span>Статус</span><span></span></div><div class="entries"></div>'+
- '<div class="about">F_ckCensor · '+(state.count||0)+' записей · хранилищ '+(state.stores||0)+'<br>Последняя полная проверка · '+checked+
+ '<div class="about">F_ckCensor · '+catalogName(state.catalogSource)+' · '+(state.count||0)+' записей · хранилищ GitHub '+(state.stores||0)+'<br>Последняя проверка · '+checked+
  '<br>Медиатека Spotify · '+(state.size||0)+' треков. Локальных файлов · '+(state.local||0)+'.</div></section><aside></aside>';
  const search=$('input',room);
  search.oninput=()=>{openFiles=null;detail=false;filter=search.value;renderRows();renderPanel();position()};
@@ -476,6 +510,384 @@ function showRoom(keep){
  if(fileFocus)$('aside input',room)?.focus();
  if(isTyping){search.focus();search.setSelectionRange(filter.length,filter.length)}
 }
+// «Для тебя» работает отдельно от выбора версии, отметок и очереди замен.
+icons.spark='M10 3c1 6 3 8 9 9-6 1-8 3-9 10C9 15 7 13 1 12c6-1 8-3 9-9ZM19 2v5M16.5 4.5h5';
+icons.plus='M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20M12 7v10M7 12h10';
+icons.library='M4 4v16M9 4v16M14 4l6 15';
+icons.shuffle='M3 6h2c6 0 7 12 13 12h3M18 15l3 3-3 3M3 18h2c2 0 3-1 5-3.5M14 9c1-2 2-3 4-3h3m-3-3 3 3-3 3';
+icons.more='M4 12h.2M12 12h.2M20 12h.2';
+icons.order='M3 5h1M3 12h1M3 19h1M8 5h13M8 12h13M8 19h13';
+icons.previous='M5 5v14M19 5 8 12l11 7z';
+icons.forward='M19 5v14M5 5l11 7-11 7z';
+icons.volume='M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6M19 6q6 6 0 12';
+const mix={active:false,loading:false,version:-1,rows:[],examples:{},total:0,hidden:new Set(),saved:new Set(),available:new Set(),
+ page:0,query:'',scope:'all',selected:'',covers:new Map(),pending:new Set(),menu:'',order:'frequency',shuffled:null,session:null};
+const mixBar=element('rpl-mix-player');
+const mixSize=30;
+const mixLabel=t=>t.artist+' — '+t.title;
+const mixCount=n=>n.toLocaleString('ru-RU')+' '+(n%100>=11&&n%100<=14?'треков':n%10===1?'трек':[2,3,4].includes(n%10)?'трека':'треков');
+const mixDuration=t=>t.ms||mix.covers.get(t.id)?.ms||0;
+const mixSorts={frequency:'По числу треков',artist:'По исполнителю',title:'По названию',newcomers:'Сначала новые имена',duets:'Сначала дуэты'};
+const mixScopes={all:'Для тебя',saved:'Избранное',hidden:'Скрытые'};
+const mixCollator=new Intl.Collator('ru',{sensitivity:'base',numeric:true});
+const mixKey=s=>normKey(s).replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+function mixTracks(){
+ const words=normKey(mix.query).split(' ').filter(Boolean);
+ const result=mix.rows.filter(t=>{
+  if(mix.scope==='saved')return mix.saved.has(t.id);
+  if(mix.scope==='hidden')return mix.hidden.has(t.id);
+  return !mix.hidden.has(t.id)
+ }).filter(t=>!words.length||words.every(w=>normKey(mixLabel(t)).includes(w)));
+ if(mix.shuffled)return result.sort((a,b)=>(mix.shuffled.get(a.id)??Infinity)-(mix.shuffled.get(b.id)??Infinity));
+ const cmp=mixCollator.compare;
+ if(mix.order==='artist')result.sort((a,b)=>cmp(a.artist,b.artist)||cmp(a.title,b.title));
+ if(mix.order==='title')result.sort((a,b)=>cmp(a.title,b.title)||cmp(a.artist,b.artist));
+ if(mix.order==='newcomers')result.sort((a,b)=>a.n-b.n);
+ if(mix.order==='duets')result.sort((a,b)=>b.common-a.common);
+ return result
+}
+function shuffleMix(){
+ if(mix.shuffled){mix.shuffled=null;return}
+ const ids=mix.rows.map(t=>t.id);
+ for(let i=ids.length-1;i>0;i--){
+  const j=Math.floor(Math.random()*(i+1));[ids[i],ids[j]]=[ids[j],ids[i]]
+ }
+ mix.shuffled=new Map(ids.map((id,i)=>[id,i]))
+}
+async function loadMix(){
+ if(mix.loading)return;
+ mix.loading=true;
+ try{
+  const result=await request('recommendations');
+  mix.rows=result.rows;mix.total=result.total;mix.examples=result.examples;mix.catalogSource=result.catalogSource;
+  mix.hidden=new Set(result.hidden);mix.saved=new Set(result.saved);mix.available=new Set(result.available);
+  mix.version=result.version;
+  if(mix.session)updateMixQueue();
+  if(mix.active)drawMix(true)
+ }catch(e){
+  if(mix.active)warn('Не удалось обновить рекомендации. Проверь связь со службой замен.');
+  diag('Рекомендации '+e.name)
+ }finally{mix.loading=false}
+}
+function mixArt(t,large=false){
+ const url=mix.covers.get(t.id)?.cover;
+ if(url)return '<img class="tile" alt="" loading="lazy" src="'+text(url)+(large?'400x400':'100x100')+'">';
+ const color=(Number(t.id)%357)||145;
+ return '<span class="tile mix-letter" style="--h:'+color+'">'+text(t.artist[0].toUpperCase())+'</span>'
+}
+async function mixCovers(tracks){
+ const ids=tracks.map(t=>t.id).filter(k=>!mix.covers.has(k)&&!mix.pending.has(k));
+ if(!ids.length)return;
+ ids.forEach(k=>mix.pending.add(k));
+ try{
+  const covers=await request('mixCovers',{ids});
+  for(const k of ids)if(covers[k])mix.covers.set(k,covers[k]);
+  const now=mix.session?.track;
+  if(now&&covers[now.id]&&mixBar.isConnected)$('.mix-cover',mixBar).innerHTML=mixArt(now);
+  if(!mix.active)return;
+  for(const el of $$('[data-mix-cover]',room)){
+   const k=el.dataset.mixCover;
+   if(!covers[k])continue;
+   const t=mix.rows.find(v=>v.id===k);
+   if(t)el.innerHTML=mixArt(t,el.classList.contains('large'))
+  }
+  for(const el of $$('[data-mix-time]',room)){
+   const ms=covers[el.dataset.mixTime]?.ms;
+   if(ms)el.textContent=stamp(ms)
+  }
+ }catch(e){diag('Обложки рекомендаций '+e.name)}
+ finally{ids.forEach(k=>mix.pending.delete(k))}
+}
+function mixRow(t,index){
+ const duration=mixDuration(t),id=t.id,available=mix.available.has(id);
+ const meter=Array.from({length:9},(_,j)=>'<i'+(j<Math.floor(t.n*9/Math.max(1,mix.rows[0]?.n||1))?' class="lit"':'')+'></i>').join('');
+ const remove=mix.hidden.has(id)?small('mix:hide:'+id,'refresh','Вернуть в подборку','mix-control'):
+  small('mix:hide:'+id,'close','Скрыть из рекомендаций','mix-control');
+ const save=mix.saved.has(id)?small('mix:save:'+id,'tick','Убрать из избранного замен','mix-control green'):
+  small('mix:save:'+id,'plus','В избранное замен','mix-control');
+ return '<div class="mix-item'+(id===mix.selected?' active':'')+'" data-mix-id="'+id+'">'+
+  btn((available?'mix:play:':'mix:pick:')+id,'<span>'+(index+1)+'</span>'+icon(available?'play':'right',15,available),'mix-number',available?'Слушать замену':'Как подключить файл')+
+  btn('mix:pick:'+id,'<span data-mix-cover="'+id+'">'+mixArt(t)+'</span><span class="grow"><b class="cut">'+text(t.title)+'</b><span class="cut muted">'+text(t.artist)+'</span></span>'+(available?'<span class="green">'+icon('song',15)+'</span>':''),'mix-track',mixLabel(t))+
+  '<span class="mix-freq"><span>'+meter+'</span>'+(t.n?mixCount(t.n):'Новый артист')+'</span>'+remove+save+
+  '<span class="mix-time" '+(duration?'':'data-mix-time="'+id+'"')+'>'+(duration?stamp(duration):'—')+'</span>'+
+  small('mix:pick:'+id,'right','Почему этот трек')+'</div>'
+}
+function mixInfo(t){
+ const panel=$('aside',room);
+ panel.innerHTML='<div class="row panelHead"><h2 class="grow">Почему этот трек</h2>'+small('mix:back','close','Свернуть подробности')+'</div>';
+ if(!t){syncMixControls();return}
+ const samples=mix.examples[t.lead]||[];
+ const artist=t.artist.split(/, | & | feat\.? | ft\.? | × /i).find(a=>mixKey(a)===t.lead)||t.lead;
+ const reason=t.n?'У тебя '+mixCount(t.n)+' с '+text(artist):'Новый артист для тебя';
+ panel.innerHTML+='<div data-mix-cover="'+t.id+'" class="large">'+mixArt(t,true)+'</div>'+
+  '<div><h3>'+text(t.title)+'</h3><div class="desc">'+text(t.artist)+'</div></div>'+
+  '<div class="box mix-reason"><b class="row">'+icon('library',18)+reason+'</b>'+
+  (t.common?'<p>Совместных треков этих артистов в медиатеке — '+t.common+'.</p>':'')+
+  samples.map(s=>'<div class="row">'+art(s)+'<span class="grow"><b class="cut">'+text(s.title)+'</b><span class="muted cut">'+text(s.artist)+'</span></span><span class="green">'+icon('tick',16)+'</span></div>').join('')+'</div>'+
+  '<div class="row muted">'+icon('song',17)+'F_ckCensor · '+catalogName(mix.catalogSource)+' · '+text(t.id)+'</div>'+
+  (mix.available.has(t.id)?btn('mix:play:'+t.id,icon('play',16,true)+'Слушать замену','pill mix-listen'):
+   '<div class="message">Добавь свою запись в папку music на рабочем столе. Подойдёт имя «'+text(t.id)+'.mp3» или «Исполнитель — Название». Подпапки тоже проверяются.</div>');
+ syncMixControls()
+}
+function mixMenu(type){
+ const sort=type==='sort',list=sort?mixSorts:mixScopes;
+ const current=sort?(mix.shuffled?'':mix.order):mix.scope;
+ return '<div class="mix-anchor">'+(sort?
+  btn('mix:menu:sort',(mix.shuffled?'Вперемешку':mixSorts[mix.order])+icon('order',19),'mix-sort','Порядок треков'):
+  btn('mix:menu:scope',icon('more',23),'mix-more','Разделы, избранное и скрытые'))+
+  '<div class="mix-popup '+type+'" hidden>'+Object.entries(list).map(([k,label])=>
+   btn('mix:'+type+':'+k,text(label)+(k===current?icon('check',16):''),k===current?'green':'')).join('')+'</div></div>'
+}
+function closeMixMenu(){
+ mix.menu='';
+ for(const menu of $$('.mix-popup',room))menu.hidden=true
+}
+document.addEventListener('pointerdown',e=>{if(mix.menu&&!e.target?.closest?.('.mix-anchor'))closeMixMenu()},true);
+function drawMix(keep=false){
+ closeMixMenu();
+ const scroll=keep?$('.mix-lines',room)?.scrollTop:0;
+ const tracks=mixTracks(),last=Math.max(0,Math.ceil(tracks.length/mixSize)-1);
+ mix.page=Math.min(last,mix.page);
+ const offset=mix.page*mixSize,page=tracks.slice(offset,offset+mixSize);
+ const selectedTrack=page.find(t=>t.id===mix.selected)||page[0];
+ mix.selected=selectedTrack?.id||'';
+ room.classList.add('mix');
+ const old=$('.mix-query',room),typing=old&&document.activeElement===old,caret=old?.selectionStart;
+ const hint={all:'Треки из каталога замен',saved:'Твои сохранённые замены',hidden:'Здесь можно вернуть трек в подборку'};
+ room.innerHTML='<section><div class="row mix-head">'+btn('mix:return',icon('flag',16)+'Замены','chip')+
+  btn('mix:open',icon('spark',16)+'Рекомендации','chip on')+'<span class="grow"></span>'+
+  (tracks.length?'<span class="muted">'+(offset+1)+'–'+(offset+page.length)+' из '+tracks.length.toLocaleString('ru-RU')+'</span>':'')+
+  small('mix:prev','left','Предыдущая страница')+small('mix:next','right','Следующая страница')+small('exit','close','Закрыть')+'</div>'+
+  '<div class="mix-hero"><h1>'+mixScopes[mix.scope]+'</h1><div class="hint">'+hint[mix.scope]+'</div>'+
+  '<div class="hint">'+mixCount(tracks.length)+' · F_ckCensor · '+catalogName(mix.catalogSource)+'</div>'+
+  '<div class="mix-stack">'+[page[2],page[4],page[0]].filter(Boolean).map(t=>'<span class="large" data-mix-cover="'+t.id+'">'+mixArt(t,true)+'</span>').join('')+'</div></div>'+
+  '<div class="row mix-tools">'+btn('mix:start',icon('play',21,true),'mix-start','Включить доступные записи по порядку')+
+  btn('mix:shuffle',icon('shuffle',25),'mix-shuffle'+(mix.shuffled?' green':''),mix.shuffled?'Вернуть сортировку':'Перемешать всю подборку')+
+  mixMenu('scope')+'<span class="grow"></span>'+small('mix:search','search','Найти трек в рекомендациях')+mixMenu('sort')+'</div>'+
+  '<input class="mix-query" placeholder="Исполнитель или трек" aria-label="Поиск по рекомендациям" value="'+text(mix.query)+'" '+(typing||mix.query?'':'hidden')+'>'+
+  '<div class="mix-lines"><div class="mix-item mix-cols"><span>#</span><span>Название</span><span class="mix-freq">У тебя</span><span></span><span></span><span class="mix-time">'+icon('clock',16)+'</span><span></span></div>'+
+  (page.map((t,i)=>mixRow(t,offset+i)).join('')||'<div class="empty">'+(mix.version<0?'Загружаю рекомендации…':mix.query?'Совпадений нет.':'Здесь пока нет треков.')+'</div>')+'</div></section><aside></aside>';
+ $('[data-rpl="mix:prev"]',room).disabled=mix.page===0;
+ $('[data-rpl="mix:next"]',room).disabled=mix.page>=last;
+ const input=$('.mix-query',room);
+ input.oninput=()=>{mix.query=input.value;mix.page=0;detail=false;drawMix()};
+ if(typing){input.focus();input.setSelectionRange(caret,caret)}
+ $('.mix-lines',room).scrollTop=scroll||0;
+ if(!page.length)detail=false;
+ $('.mix-start',room).disabled=!tracks.some(t=>mix.available.has(t.id))&&!mix.session;
+ mixInfo(selectedTrack);position();mixCovers(page)
+}
+// У рекомендаций нет URI Spotify. Очередь и звук остаются в расширении.
+// Подмена состояния PlayerAPI для таких записей ломает штатные панели Spotify.
+function mixPlaylist(){
+ return mixTracks().filter(t=>mix.available.has(t.id))
+}
+function updateMixQueue(tracks=mixPlaylist()){
+ const s=mix.session;if(!s)return;
+ const i=tracks.findIndex(t=>t.id===s.track.id);
+ if(i<0){
+  // При скрытии текущая запись доигрывает. Фильтр просмотра не заменяет очередь.
+  s.queue=s.queue.filter(t=>t.id===s.track.id||(!mix.hidden.has(t.id)&&mix.available.has(t.id)));
+  s.index=s.queue.findIndex(t=>t.id===s.track.id)
+ }else{s.queue=tracks;s.index=i}
+ syncMixControls()
+}
+function syncMixControls(){
+ const s=mix.session,id=s?.track.id,playing=!!s&&!s.paused;
+ function set(el,on,size,label=''){
+  if(!el)return;
+  const title=on?'Пауза':label||'Воспроизвести';
+  if(el.dataset.state===title)return;
+  el.dataset.state=el.title=title;el.setAttribute('aria-label',title);
+  el.setAttribute('aria-pressed',String(on));
+  const tag=icon(on?'pause':'play',size,true);
+  if(el.classList.contains('mix-number'))$('svg',el).outerHTML=tag;
+  else el.innerHTML=tag+(el.classList.contains('mix-listen')?title:'')
+ }
+ if(mix.active&&room.isConnected){
+  set($('.mix-start',room),playing,21);
+  for(const row of $$('.mix-item[data-mix-id]',room)){
+   const current=row.dataset.mixId===id;
+   row.classList.toggle('now',current);
+   if(mix.available.has(row.dataset.mixId))set($('.mix-number',row),current&&playing,15)
+  }
+  set($('.mix-listen',room),playing&&mix.selected===id,16,'Слушать замену')
+ }
+ if(!s||!mixBar.isConnected)return;
+ set($('.mix-toggle',mixBar),playing,17);
+ $('.mix-index',mixBar).textContent=(s.index+1)+' / '+s.queue.length;
+ $('.mix-forward',mixBar).disabled=s.index>=s.queue.length-1;
+ $('.mix-seek',mixBar).disabled=!s.player;
+ mixProgress(s)
+}
+function mixProgress(s){
+ if(!mixBar.isConnected)return;
+ const a=s.player,t=a?.currentTime||0,d=a?.duration||mixDuration(s.track)/1000;
+ const slider=$('.mix-seek',mixBar);
+ slider.max=d||1;slider.value=t;
+ slider.style.setProperty('--pos',(d?t*100/d:0)+'%');
+ $('.mix-elapsed',mixBar).textContent=a?stamp(t*1000):'…';
+ $('.mix-length',mixBar).textContent=d?stamp(d*1000):'—'
+}
+function mixVolume(){
+ return clamp(engine.userVol??engine.pb?.__volume??P.getVolume?.()??1)
+}
+function showMixBar(s){
+ const t=s.track;
+ mixBar.innerHTML=btn('mix:locate','<span class="mix-cover">'+mixArt(t)+'</span><span class="grow"><b class="cut">'+text(t.title)+'</b><span class="cut muted">'+text(t.artist)+'</span></span>','mix-current',mixLabel(t))+
+  '<div class="mix-transport"><div class="row">'+small('mix:previous','previous','Предыдущий трек')+btn('mix:toggle','','mix-toggle')+small('mix:forward','forward','Следующий трек','mix-forward')+'</div>'+
+  '<div class="row"><time class="mix-elapsed"></time><input type="range" min="0" step="0.1" class="mix-seek" aria-label="Позиция в треке"><time class="mix-length"></time></div></div>'+
+  '<div class="row mix-right"><span class="mix-index"></span>'+icon('volume',17)+'<input type="range" min="0" max="1" step="0.01" class="mix-volume" aria-label="Громкость рекомендаций">'+small('mix:stop','close','Остановить рекомендации и вернуться к плееру Spotify')+'</div>';
+ const volume=$('.mix-volume',mixBar);
+ volume.value=s.volume;
+ volume.oninput=()=>{s.volume=Number(volume.value);if(s.player)s.player.volume=volumeGain(s.volume)};
+ $('.mix-seek',mixBar).oninput=e=>{
+  if(!s.player)return;
+  s.player.currentTime=Number(e.target.value);s.ended=false;mixProgress(s)
+ };
+ if(!mixBar.isConnected)document.body.append(mixBar);
+ syncMixControls()
+}
+function stopMix(){
+ const s=mix.session;if(!s)return;
+ mix.session=null;s.player?.close();mixBar.remove();syncMixControls()
+}
+function toggleMix(){
+ const s=mix.session;if(!s)return;
+ if(s.ended)return startMix(s.queue,0,mix.selected===s.track.id);
+ s.paused=!s.paused;
+ if(s.paused)s.player?.pause();else s.player?.play();
+ syncMixControls()
+}
+function stepMix(dir,auto=false){
+ const s=mix.session;if(!s)return;
+ if(dir<0&&(s.index===0||s.player?.currentTime>3)){
+  if(s.player)s.player.currentTime=0;
+  s.ended=false;mixProgress(s);return
+ }
+ let i=s.index+dir;
+ while(s.queue[i]&&!mix.available.has(s.queue[i].id))i+=dir;
+ if(s.queue[i]){
+  const follow=mix.active&&mix.selected===s.track.id&&!mix.menu&&
+   !document.activeElement?.matches?.('.mix-query');
+  return startMix(s.queue,i,follow)
+ }
+ if(auto){s.paused=s.ended=true;syncMixControls()}
+}
+function locateMix(explicit=true){
+ const t=mix.session?.track;if(!t)return;
+ if(!room.isConnected)openRoom('');
+ let i=mixTracks().findIndex(r=>r.id===t.id);
+ if(i<0&&!explicit)return;
+ if(i<0){
+  mix.query='';mix.scope=mix.hidden.has(t.id)?'hidden':'all';
+  i=mixTracks().findIndex(r=>r.id===t.id)
+ }
+ if(i<0)return;
+ const page=Math.floor(i/mixSize),keep=mix.active&&page===mix.page;
+ mix.active=true;detail=false;mix.page=page;mix.selected=t.id;
+ drawMix(keep);$('.mix-item.now',room)?.scrollIntoView({block:'nearest'})
+}
+async function startMix(queue,index,follow=false){
+ const track=queue[index];
+ if(!track||!mix.available.has(track.id))return;
+ if(!engine.ready){warn('Плеер ещё запускается. Попробуй через секунду.');return}
+ if(!isLocalOutput()){warn('Для рекомендаций выбери этот компьютер в меню устройств Spotify.');return}
+ const prior=mix.session;
+ const s={track,queue,index,player:null,paused:false,ended:false,volume:prior?.volume??mixVolume(),starting:true};
+ try{
+  if(job)stopPreview(true);
+  if(virtual.active)leaveVirtualSession();
+  prior?.player?.close();
+  mix.session=s;
+  engine.load++;engine.uri=null;engine.key='';
+  audio?.close();audio=null;releaseEngineVolume();
+  s.origin=nativeState()?.item?.uri;
+  showMixBar(s);
+  if(follow&&mix.active&&room.isConnected)locateMix(false);
+  mixCovers([track]);
+  // Ждём реальной паузы. Запоздалый ответ от прежнего трека игнорируется.
+  if(!nativePaused()){
+   await engine.api.pause();
+   for(let i=0;i<25&&mix.session===s&&!nativePaused();i++)await sleep(40)
+  }
+  if(mix.session!==s)return;
+  if(!nativePaused()||nativeState()?.item?.uri!==s.origin)throw Error('Spotify не встал на паузу');
+  s.starting=false;
+  const raw=await request('mixAudio',{id:track.id},true);
+  if(mix.session!==s)return;
+  const ctx=getAudioContext(),buffer=await ctx.decodeAudioData(raw);
+  if(mix.session!==s)return;
+  if(!nativePaused()||nativeState()?.item?.uri!==s.origin){stopMix();return}
+  const a=s.player=bufferPlayer(buffer,volumeGain(s.volume));
+  a.onended=()=>{if(mix.session===s)stepMix(1,true)};
+  if(!s.paused)a.play();
+  syncMixControls();
+  diag('Рекомендации. Загружен трек '+track.id+', позиция '+(index+1)+' из '+queue.length+', длительность '+Math.round(buffer.duration)+' с.')
+ }catch(e){
+  if(mix.session!==s)return;
+  stopMix();
+  const reason=explainAudio(e);
+  diag('Рекомендации. Ошибка запуска '+track.id+' '+reason);
+  warn('Не удалось включить «'+track.title+'». '+reason)
+ }
+}
+async function playMix(id){
+ const s=mix.session;
+ if(s&&(!id||s.track.id===id)&&!s.ended)return toggleMix();
+ const tracks=mixPlaylist(),index=id?tracks.findIndex(t=>t.id===id):0;
+ if(!tracks[index]){
+  info('В этой подборке пока нет подключённых записей.');return
+ }
+ await startMix(tracks,index,true)
+}
+async function mixAction(action,id){
+ if(action==='toggle')return toggleMix();
+ if(action==='stop')return stopMix();
+ if(action==='previous'||action==='forward')return stepMix(action==='previous'?-1:1);
+ if(action==='locate')return locateMix();
+ if(action==='open'){
+  if(!mix.active){stopPreview(true);openFiles=null;mix.active=true;detail=false;drawMix()}
+  await loadMix();return
+ }
+ if(!mix.active)return;
+ if(action==='return'){mix.active=false;detail=false;closeMixMenu();showRoom(false);return}
+ if(action==='back'){detail=false;room.classList.add('folded');position();return}
+ if(action==='search'){const el=$('.mix-query',room);el.hidden=false;el.focus();return}
+ if(action==='menu'){
+  const open=mix.menu!==id;closeMixMenu();
+  if(open){mix.menu=id;$('.mix-popup.'+id,room).hidden=false}
+  return
+ }
+ if(['scope','sort','shuffle','next','prev'].includes(action)){
+  if(action==='scope'){mix.scope=id;mix.query=''}
+  if(action==='sort'){mix.order=id;mix.shuffled=null}
+  if(action==='shuffle')shuffleMix();
+  mix.page=action==='next'?mix.page+1:action==='prev'?Math.max(0,mix.page-1):0;
+  if((action==='sort'||action==='shuffle')&&mix.session)updateMixQueue();
+  detail=false;drawMix();return
+ }
+ if(action==='start'||action==='play')return playMix(id);
+ const t=mix.rows.find(t=>t.id===id);
+ if(!t)return;
+ if(action==='pick'){
+  room.classList.remove('folded');mix.selected=id;detail=true;
+  for(const row of $$('.mix-item[data-mix-id]',room))row.classList.toggle('active',row.dataset.mixId===id);
+  mixInfo(t);$('aside',room).scrollTop=0;position();return
+ }
+ if(action!=='save'&&action!=='hide')return;
+ const save=action==='save',field=save?'saved':'hidden',on=!mix[field].has(id);
+ try{
+  const result=await request(save?'mixSave':'mixHide',{id,[action]:on});
+  mix[field]=new Set(result[field]);
+  if(mix.session)updateMixQueue();
+  if(mix.active){
+   detail=false;drawMix(true);
+   info(save?(on?'Добавлено в избранное замен':'Убрано из избранного замен'):(on?'Трек скрыт из подборки':'Трек возвращён в подборку'))
+  }
+ }catch(e){diag('Рекомендации '+action+' '+e.name);warn('Не удалось сохранить изменение в рекомендациях.')}
+}
+
 function bounds(t,ms){
  const point=Math.max(0,Math.min(ms||Infinity,t.mark??Math.min(30000,(ms||60000)*.3)));
  const start=Math.max(0,Math.min(point-6000,(ms||Infinity)-12000));
@@ -501,6 +913,7 @@ function preview(t,v){
  '<div class="desc">'+text(desc)+'</div>'+actions+'</div>'
 }
 function renderPanel(){
+ if(mix.active)return;
  const t=known.get(selected),el=$('aside',room);
  if(!el)return;
  if(openFiles){filePanel(el);return}
@@ -546,9 +959,9 @@ function renderPanel(){
  const searchState=Object.entries(t.providers||{}).map(([name,result])=>
   '<span class="'+(result.error?'amber':'')+'">'+text(name)+' · '+(result.error?text(result.error):result.count)+'</span>').join(' / ');
  const searching=state.active===t.uri||t.retry;
-const meta=idx?'<div class="registry">F_ckCensor · № '+text(idx.id)+' · '+(idx.unversioned?'без номера версии':'версия '+text(idx.v))+
- (idx.ms?' · '+stamp(idx.ms):' · длительность неизвестна')+'<br>'+text(idx.bucket)+' · '+(idx.exact?'точный ID':'по названию и исполнителю')+
- '<br>'+(idx.verifiedDate?'Дата правки записи · '+date(Date.parse(idx.modified)/1000):'Актуальность отдельной записи не подтверждена')+
+const meta=idx?'<div class="registry">F_ckCensor · '+catalogName(idx.catalog)+' · № '+text(idx.id)+' · '+text(catalogVersion(idx))+
+ (idx.ms?' · '+stamp(idx.ms):' · длительность неизвестна')+'<br>'+(idx.exact?'Точный ID':'По названию и исполнителю')+
+ (idx.bucket?'<br>GitHub · '+text(idx.bucket)+(idx.verifiedDate?' · '+date(Date.parse(idx.modified)/1000):''):'')+
  (idx.change?'<br>Запись изменена без смены номера. Содержимое требует проверки.':'')+'</div>':'';
 let savedLink='';
 if(t.bookmark&&!(ref&&t.bookmark===v.id)){
@@ -770,6 +1183,7 @@ function collectVirtualQueue(uri){
 async function startVirtual(t,opts={}){
  if(!t?.uri||!replacementChoice(t.uri))return false;
  if(!engine.ready){warn('Плеер Spotify ещё запускается. Повтори через секунду.');return false}
+ stopMix();
  if(virtual.active&&virtual.uri===t.uri){
   if(virtual.paused||virtual.ended)await virtualResume();else refreshEngineState();
   return true
@@ -814,7 +1228,8 @@ async function advanceVirtual(dir){
  const step=dir<0?-1:1;
  if(step<0&&audio&&audio.currentTime>3){engineSeek(0);return true}
  for(let i=virtual.index+step;i>=0&&i<virtual.queue.length;i+=step){
-  const uri=virtual.queue[i];if(uri===virtual.uri||!valid(uri))continue;
+  const uri=virtual.queue[i];if(uri===virtual.uri)continue;
+  if(!valid(uri))continue;
   const t=known.get(uri);
   if(t?.playable===false){
    if(replacementChoice(uri)){await startVirtual(t,{queue:virtual.queue});return true}
@@ -978,6 +1393,7 @@ async function initEngine(){
  if(engine.nativePause)api.pause=async(...args)=>virtual.active?virtualPause():engine.nativePause(...args);
  if(engine.nativeResume)api.resume=async(...args)=>virtual.active?virtualResume():engine.nativeResume(...args);
  if(engine.nativePlay)api.play=async(...args)=>{
+  stopMix();
   if(virtual.active)leaveVirtualSession();
   return engine.nativePlay(...args);
  };
@@ -1013,6 +1429,11 @@ function exitOriginalPreview(){
 }
 function engineTick(){
  if(!engine.ready||!engine.api)return;
+ if(mix.session){
+  const s=mix.session;
+  if(!s.starting&&(!nativePaused()||nativeState()?.item?.uri!==s.origin||!isLocalOutput()))stopMix();
+  else{mixProgress(s);return}
+ }
  if(engine.bypass)return;
  let state=engine.real;try{const fresh=engine.api.getState?.();if(fresh)state=fresh}catch{}
  if(!state?.item)return;
@@ -1072,6 +1493,7 @@ async function togglePreview(t,id){
  const v=t.variants?.[variant];
  if(id==='a'&&!t.playable)return;
  if(id==='b'&&!playableVariant(v))return;
+ stopMix();
  if(job?.id===id&&job?.uid===t.uri&&(id==='a'||job.variant===v.id)){stopPreview(true);return}
  stopPreview(true);
  const span=bounds(t,id==='b'?(v.ms||t.ms):t.ms);
@@ -1135,6 +1557,7 @@ async function togglePreview(t,id){
 }
 async function playFullReplacement(t,v){
  if(!t||!playableVariant(v))return;
+ stopMix();
  if(t.playable){
   try{
    if(current?.uri!==t.uri){await nativePlayUri(t.uri);for(let i=0;i<45&&nativeState()?.item?.uri!==t.uri;i++)await sleep(100)}
@@ -1170,15 +1593,21 @@ function stopEverythingForAction(){
 }
 async function handleReplacementAction(action){
  if(!action)return;
+ if(action.startsWith('mix:'))return mixAction(...action.split(':').slice(1));
  const getSelected=selectedRow,getVariant=selectedVariant,t=getSelected(),v=getVariant();
  if(action==='open'){openRoom('');return}
  if(action==='flag'){await flagTrack(fromPlayer()?.uri);return}
  if(action==='file'){stopPreview(true);await chooseFile(t?.uri);return}
  if(action==='cancelFile'){openFiles=null;renderPanel();return}
  if(action.startsWith('bind:')&&openFiles){
-  const track=openFiles.track;
+  const picker=openFiles,track=picker.track;
   if(await mutate('bind',track,{id:action.slice(5)})){
-   openFiles=null;openRoom(track.uri);info('Свой файл привязан к треку')
+   if(openFiles===picker){
+    openFiles=null;variant=0;
+    if(!rowsFor().some(t=>t.uri===track.uri)){selected='';detail=false}
+    showRoom(true)
+   }
+   info('Свой файл привязан к треку')
   }
   return
  }
@@ -1388,10 +1817,19 @@ async function startup(){
   const now=Date.now();if(now-decorateAt<120)return;decorateAt=now;decorate();
  },true);
  document.addEventListener('keydown',event=>{
-  if(event.key==='Escape'&&room.isConnected){stopPreview(true);closeRoom()}
- });
+  if(mix.session&&event.code==='Space'&&!event.target?.closest?.('input,textarea,[contenteditable=true]')){
+   event.preventDefault();event.stopImmediatePropagation();
+   if(!event.repeat)toggleMix();
+   return
+  }
+  if(event.key==='Escape'&&room.isConnected){
+   if(mix.menu){closeMixMenu();return}
+   stopPreview(true);closeRoom()
+  }
+ },true);
  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')stopPreview(true)});
  window.addEventListener('beforeunload',()=>{
+  stopMix();
   stopPreview(true);
   if(virtual.active){virtual.active=false;document.body.classList.remove('rpl-virtual-active')}
   if(audio){audio.close();audio=null}
@@ -1434,6 +1872,8 @@ try{
      playing:!!audio&&!audio.paused,paused:audio?audio.paused:null,duration:audio?.duration||0,
      position:audio?.currentTime||0,userVol:engine.userVol,gain:audio?.level??0,nativeVol:engine.pb?.__volume??null,
      stateUri:engine.real?.item?.uri||'',stateDuration:engine.real?.duration||0},
+    mix:mix.session?{id:mix.session.track.id,paused:mix.session.paused,loaded:!!mix.session.player,
+     queue:mix.session.queue.length,index:mix.session.index,position:mix.session.player?.currentTime||0}:null,
     prefetch:prefetch?{uri:prefetch.uri,key:prefetch.key,bytes:prefetch.raw.byteLength}:null,prefetchBusy,
     virtual:{active:virtual.active,playing:!!audio&&!audio.paused,paused:virtual.paused,ended:virtual.ended,
      uri:virtual.uri,position:virtualPositionMs(),duration:virtualDurationMs(),queue:virtual.queue.length,index:virtual.index},

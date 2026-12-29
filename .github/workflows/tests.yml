@@ -23,9 +23,12 @@ jobs:
       - name: Registry, library, HTTP and loudness tests
         working-directory: src/repair/replacements
         run: python -B -X utf8 -m unittest test_replacements -v
+      - name: Recommendations and S3 audio
+        working-directory: src/repair/replacements
+        run: python -B -X utf8 -m unittest test_recommendations -v
       - name: Проверка плеера и меню замен
         working-directory: src/repair/replacements
         run: node --test test_player.cjs
       - name: Lint
         working-directory: src/repair/replacements
-        run: python -m ruff check registry.py service.py metadata_search.py reference_audio.py test_replacements.py --select E9,F63,F7,F82
+        run: python -m ruff check registry.py service.py metadata_search.py reference_audio.py test_replacements.py test_recommendations.py --select E9,F63,F7,F82

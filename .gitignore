@@ -7,6 +7,8 @@ local.key
 export.key
 *.key
 marks.json
+recommendations-hidden.json
+recommendations-saved.json
 library.json
 install-state.json
 registry.lock

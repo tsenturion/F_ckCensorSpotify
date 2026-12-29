@@ -170,6 +170,107 @@ class IndexUpdateTests(unittest.TestCase):
         deploy['install_seed'](HERE/'registry.json', self.index)
         self.assertEqual(registry.load(self.index,{}),new)
 
+class S3CatalogTests(unittest.TestCase):
+    """Проверяем независимость каталогов на разных версиях одной записи."""
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch=mock.patch.object(registry,'INDEX',Path(tmp.name)/'registry.json')
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.github=catalog('FkCensorData_01',version='7')
+        self.s3=catalog('ignored',version='9',title='Основная')
+        src=self.s3['sources'][0]
+        group=src['tracksStorages'][0]
+        group['urlTemplate']=registry.S3+'metadata'
+        group['trackIds'].extend([222,600000001000000])
+        src['tracks']['600000001000000']=dict(title='Другой трек',artists=[dict(name='Другой')])
+        self.table=r'| [Снежок](https://music.yandex.ru/track/222) | [\[виа\] гагарин](https://music.yandex.ru/artist/1) |'
+        self.down=set()
+        self.requests=[]
+        self.s3_tag='s1'
+
+    def fetch(self,url,etag=None):
+        self.requests.append((url,etag))
+        if url==registry.MATCHES:
+            return json.dumps([dict(spotify_id='A'*22,yandex_id='111')]),'match'
+        if url==registry.REPOS:
+            return json.dumps([dict(name='FkCensorData',pushed_at='base')]),'repo'
+        base=registry.S3 if url.startswith(registry.S3) else registry.BASE
+        if base in self.down:
+            raise TimeoutError()
+        primary=base==registry.S3
+        if url==base+'list_v2.json':
+            data,tag=json.dumps(self.s3 if primary else self.github),self.s3_tag if primary else 'g1'
+        elif url==base+'README.md':
+            data,tag=(self.table,'s2') if primary else ('таблица','g2')
+        else:
+            raise AssertionError('Запрос вне каталога')
+        return (None if etag==tag else data),tag
+
+    def sync(self,old=None):
+        with mock.patch.object(registry,'fetch',self.fetch):
+            return registry.refresh(old or {},lambda message:None)
+
+    def test_primary_and_tags(self):
+        one=self.sync()
+        self.assertEqual(one['catalogSource'],'s3')
+        self.assertEqual(len(one['rows']),3)
+        self.assertEqual(one['rows']['222']['artist'],'[виа] гагарин')
+        self.assertEqual(one['rows']['111']['v'],'9')
+        self.assertEqual(registry.github_rows(one)['111']['v'],'7')
+        idx=registry.Registry(one)
+        linked=idx.match(dict(uri='spotify:track:'+'A'*22))
+        self.assertEqual(linked['catalogVersion'],'9')
+        self.assertEqual(linked['v'],'7')
+        self.assertFalse(idx.describe('222',one['rows']['222'],{})['bucket'])
+        self.requests.clear()
+        two=self.sync(one)
+        self.assertEqual(one['rows'],two['rows'])
+        self.assertIn((registry.S3+'list_v2.json','s1'),self.requests)
+        self.assertIn((registry.BASE+'list_v2.json','g1'),self.requests)
+        self.assertIn((registry.S3+'README.md','s2'),self.requests)
+        self.assertIn((registry.BASE+'README.md','g2'),self.requests)
+
+    def test_failover_and_recovery(self):
+        one=self.sync()
+        self.down={registry.S3}
+        two=self.sync(one)
+        self.assertEqual(two['catalogSource'],'github')
+        self.assertEqual(two['rows'],one['githubRows'])
+        self.assertFalse(two['failed'])
+        self.assertTrue(two['sources']['s3']['error'])
+        self.down={registry.BASE}
+        three=self.sync(two)
+        self.assertEqual(three['catalogSource'],'s3')
+        self.assertEqual(three['rows'],one['rows'])
+        self.assertEqual(three['githubRows'],two['rows'])
+        self.assertFalse(three['failed'])
+
+    def test_no_service_keeps_last_snapshot(self):
+        one=self.sync()
+        self.down={registry.S3,registry.BASE}
+        two=self.sync(one)
+        self.assertTrue(two['failed'])
+        self.assertEqual(one['rows'],two['rows'])
+        self.assertEqual(one['githubRows'],two['githubRows'])
+        self.assertEqual(one['etags'],two['etags'])
+        self.assertEqual(two,registry.load(registry.INDEX,{}))
+
+    def test_partial_json_and_foreign_template_do_not_replace_snapshot(self):
+        one=self.sync()
+        group=self.s3['sources'][0]['tracksStorages'][0]
+        self.s3_tag='invalid'
+        group['trackIds']=[111]
+        two=self.sync(one)
+        self.assertEqual(two['catalogSource'],'github')
+        self.assertEqual(two['etags']['s3List'],'s1')
+        group['urlTemplate']='https://example.org/metadata'
+        three=self.sync(two)
+        self.assertEqual(three['catalogSource'],'github')
+        self.assertEqual(three['etags']['s3List'],'s1')
+
+
 class FakeResponse:
     def __init__(self, data):
         self.data = data
@@ -225,6 +326,29 @@ class RemoteStorageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     service.remote_file({'bucket': 'FkCensorData_22', 'track_id': '1', 'version': '1'})
             self.assertFalse(list(Path(temp).rglob('*.audio')))
+
+    def test_s3_audio_is_cached_by_version_and_replaces_old_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp) / 'fcensor'
+            old = cache / 's3' / '123-1.audio'
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b'x' * 9000)
+            calls = []
+
+            def fake_urlopen(request, timeout=0):
+                calls.append(request.full_url)
+                return FakeResponse(b'y' * 9000)
+
+            variant = dict(storage='s3', catalog='s3', track_id='123', version='2')
+            with mock.patch.object(service, 'CACHE', cache), \
+                    mock.patch.object(service.urllib.request, 'urlopen', side_effect=fake_urlopen):
+                target = service.remote_file(variant)
+                self.assertEqual(target, cache / 's3' / '123-2.audio')
+                self.assertEqual(target.read_bytes(), b'y' * 9000)
+                self.assertFalse(old.exists())
+                self.assertEqual(calls, ['https://s3.spb.sprinthost.ru/s3-1030490/tracks/123?v=2'])
+                self.assertEqual(service.remote_file(variant), target)
+                self.assertEqual(len(calls), 1)
 
 
 URI1 = 'spotify:track:' + 'A' * 22
@@ -569,6 +693,50 @@ class LibraryTests(unittest.TestCase):
         row = self.row(URI1)
         self.assertEqual(row['status'], 'done')
         self.assertEqual(row['error'], '')
+
+    def test_s3_only_record_builds_a_playable_variant(self):
+        self.lib.idx = registry.Registry({
+            'catalogSource': 's3',
+            'githubRows': {},
+            'repos': {},
+            'rows': {
+                '222': {'title': 'Тестовый трек', 'artist': 'Тестовый Исполнитель',
+                        'ms': 180000, 'v': '9', 'bucket': '', 'versioned': True},
+            },
+        })
+        self.lib.rebuild()
+        row = self.row(URI3)
+        self.assertEqual(row['status'], 'warn')
+        self.assertEqual(row['record']['catalog'], 's3')
+        self.assertFalse(row['chosen'])
+        variant = next(v for v in row['variants'] if v['kind'] == 'fcensor')
+        self.assertEqual(variant['storage'], 's3')
+        self.assertEqual(variant['bucket'], '')
+        self.assertEqual(variant['version'], '9')
+        self.assertEqual(row['auto'], variant['id'])
+        with mock.patch.object(service, 'remote_file', return_value=self.mp3) as remote:
+            data = service.audio(self.lib, {'uri': URI3, 'id': variant['id'],
+                                            'clip': False, 'start': 0})
+        remote.assert_called_once()
+        self.assertGreater(len(data), 50000)
+
+    def test_s3_catalog_uses_s3_for_github_overlap(self):
+        github = {'title': 'Тестовый трек', 'artist': 'Тестовый Исполнитель',
+                  'ms': 180000, 'v': '7', 'bucket': 'FkCensorData_22', 'versioned': True}
+        s3 = {'title': 'Тестовый трек', 'artist': 'Тестовый Исполнитель',
+              'ms': 180000, 'v': '9', 'bucket': '', 'versioned': True}
+        self.lib.idx = registry.Registry({
+            'catalogSource': 's3',
+            'githubRows': {'111': github},
+            'repos': {'FkCensorData_22': '2026-12-09T18:15:36Z'},
+            'rows': {'111': s3},
+        })
+        self.lib.rebuild()
+        variant = next(v for v in self.row(URI1)['variants'] if v['kind'] == 'fcensor')
+        self.assertEqual(variant['storage'], 's3')
+        self.assertEqual(variant['catalog'], 's3')
+        self.assertEqual(variant['version'], '9')
+        self.assertEqual(variant['bucket'], '')
 
     def test_full_kind_excludes_cards_without_full_audio(self):
         self.assertEqual(reference_audio.full_kind('https://music.yandex.ru/album/1/track/2'), 'yandex')
