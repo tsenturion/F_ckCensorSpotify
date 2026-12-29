@@ -235,7 +235,6 @@ class Library:
         self.refreshing=False
         self.completed=0
         self.refresh_error=''
-        self.played=set()
         self.approving=set()
         self.errors={}
         self.active=''
@@ -377,17 +376,16 @@ class Library:
                 variants.remove(chosen)
                 variants.insert(0,chosen)
                 error=self.errors.get((uid,chosen['key']),'')
-                verified=chosen['kind']=='local' or chosen['key'] in self.played
                 approved=bool(m.get('approved') and chosen['kind']=='local'
                               and chosen['key']==m.get('chosen'))
                 if approved:
                     approved_ref=m['approved']
                 if error:
                     status='unverified'
-                elif approved and chosen['key'] not in self.played:
+                elif approved and m.get('verified')!=chosen['key']:
                     status='approved'
                 else:
-                    status='done' if verified else 'unverified'
+                    status='done'
             elif not marked and t['playable']:
                 status='warn'
             elif variants:
@@ -458,6 +456,7 @@ class Library:
             key='local:'+rel+'#'+str(info.st_mtime_ns)
             m.update(bound=rel,chosen=key,rejected=[x for x in m.get('rejected',[]) if x!=key])
             m.pop('approved',None)
+            m.pop('verified',None)
             m.setdefault('reason','Другая запись')
             for k in ('revision','ignore','blocked'):
                 m.pop(k,None)
@@ -475,6 +474,7 @@ class Library:
             for k in ('chosen','bound','revision'):
                 m.pop(k,None)
             m.pop('approved',None)
+            m.pop('verified',None)
             m.update(reason=m.get('reason') or row.get('reason') or 'Цензура',checked=0)
         elif op=='restore':
             m.update(rejected=[])
@@ -487,8 +487,10 @@ class Library:
                 m['checked']=0
                 if v['key']==m.get('chosen'):
                     m.pop('chosen',None)
+                    m.pop('verified',None)
                 if v['id']==m.get('approved'):
                     m.pop('approved',None)
+                    m.pop('verified',None)
                     m.pop('chosen',None)
                     m.pop('bound',None)
             elif op=='select':
@@ -498,6 +500,7 @@ class Library:
                 m.pop('revision',None)
                 m.pop('bound',None)
                 m.pop('approved',None)
+                m.pop('verified',None)
                 if v['kind']=='local':
                     m['bound']=v['note']
             else:
@@ -760,6 +763,7 @@ def approve_reference(lib,body):
             m.update(track=item,at=int(time.time()*1000))
             m.pop('revision',None)
             m.pop('ignore',None)
+            m.pop('verified',None)
             downloads=dict(m.get('downloads') or {}) if isinstance(m.get('downloads'),dict) else {}
             downloads[ref_id]=rel
             m.update(downloads=downloads,approved=ref_id,chosen=key,bound=rel)
@@ -768,7 +772,6 @@ def approve_reference(lib,body):
             m['rejected']=[x for x in m.get('rejected',[]) if x!=ref_id]
             m.setdefault('reason',row.get('reason') or ('Цензура' if item['playable'] else 'Недоступен'))
             lib.marks[uid]=m
-            lib.played.discard(key)
             lib.save()
             lib.rebuild()
             WAKE.set()
@@ -802,8 +805,13 @@ def command(lib,path,body):
                 lib.errors[uid,key]=error
                 log('Ошибка воспроизведения '+choice['kind']+'. '+error)
             else:
-                lib.played.add(key)
                 lib.errors.pop((uid,key),None)
+                mark=lib.marks.get(uid)
+                if mark and mark.get('chosen')==key and mark.get('verified')!=key:
+                    mark=dict(mark)
+                    mark['verified']=key
+                    lib.marks[uid]=mark
+                    lib.save()
             lib.rebuild()
         elif path=='refresh':
             now=time.monotonic()

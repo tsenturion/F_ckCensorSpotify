@@ -309,7 +309,7 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(marked['variants'][0]['ms'], 180000)
         self.assertEqual(marked['chosen'], '')
         unavailable = self.row(URI2)
-        self.assertEqual(unavailable['status'], 'unverified')
+        self.assertEqual(unavailable['status'], 'done')
         self.assertEqual(unavailable['chosen'], 'fcensor:111@7|FkCensorData_22|')
         self.assertEqual(unavailable['variants'][0]['kind'], 'fcensor')
         self.assertIn('local', [v['kind'] for v in unavailable['variants']])
@@ -319,7 +319,9 @@ class LibraryTests(unittest.TestCase):
 
     def test_select_latest_version_and_dynamic_registry_invalidation(self):
         self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|'})
-        self.assertEqual(self.row(URI1)['status'], 'unverified')
+        self.assertEqual(self.row(URI1)['status'], 'done')
+        self.lib.rebuild()
+        self.assertEqual(self.row(URI1)['status'], 'done')
         service.command(self.lib,'playback',{'uri':URI1, 'key':self.row(URI1)['chosen']})
         self.assertEqual(self.row(URI1)['status'], 'done')
         self.assertEqual(self.row(URI1)['chosen'], 'fcensor:111@7|FkCensorData_22|')
@@ -475,6 +477,9 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(row['status'], 'done')
         self.assertEqual(row['approved'], url)
         self.assertEqual(row['bookmark'], url)
+        self.assertEqual(self.lib.marks[URI1].get('verified'), local['key'])
+        self.lib.rebuild()
+        self.assertEqual(self.row(URI1)['status'], 'done')
 
     def test_reference_download_does_not_overwrite_other_saved_link(self):
         saved = 'https://music.yandex.ru/album/24309339/track/109739732'
@@ -550,6 +555,20 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(row['auto'], '')
         self.assertFalse(row['chosen'])
         self.assertEqual(row['status'], 'compare')
+
+    def test_playback_error_marks_only_failed_choice_for_review(self):
+        fcensor = self.row(URI1)['auto']
+        self.lib.action('select', {'uri': URI1, 'id': fcensor})
+        self.assertEqual(self.row(URI1)['status'], 'done')
+        service.command(self.lib, 'playback', {'uri': URI1, 'key': fcensor,
+                                               'error': 'Не удалось декодировать запись'})
+        row = self.row(URI1)
+        self.assertEqual(row['status'], 'unverified')
+        self.assertEqual(row['error'], 'Не удалось декодировать запись')
+        service.command(self.lib, 'playback', {'uri': URI1, 'key': fcensor})
+        row = self.row(URI1)
+        self.assertEqual(row['status'], 'done')
+        self.assertEqual(row['error'], '')
 
     def test_full_kind_excludes_cards_without_full_audio(self):
         self.assertEqual(reference_audio.full_kind('https://music.yandex.ru/album/1/track/2'), 'yandex')
@@ -677,7 +696,7 @@ class LibraryTests(unittest.TestCase):
                 self.assertEqual(json.loads(response.read()), {'same': True})
             with call('select', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|'}) as response:
                 snapshot = json.loads(response.read())
-            self.assertEqual(next(r for r in snapshot['rows'] if r['uri'] == URI1)['status'], 'unverified')
+            self.assertEqual(next(r for r in snapshot['rows'] if r['uri'] == URI1)['status'], 'done')
             with mock.patch.object(service, 'remote_file', return_value=self.mp3):
                 with call('audio', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': True, 'start': 0}) as response:
                     self.assertEqual(response.headers['Content-Type'], 'audio/mpeg')

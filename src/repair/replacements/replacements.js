@@ -541,7 +541,7 @@ function renderPanel(){
 }else{
   controls=(chosen?btn('full',icon('play',15,true)+'Слушать выбранную версию','primary'):btn('confirm',icon('check')+'Выбрать эту версию','primary'))+
     (chosen?btn('reset','Отменить выбор','bare'):btn('reject','Не подходит','bare'));
-  note=t.error?text(t.error):chosen&&t.status==='unverified'?'Версия выбрана. Воспроизведение ещё не проверено.':chosen?'Выбор сохранён для этого трека.':t.mark!=null?'Сравни фрагменты вокруг отметки. Длительность сама по себе не подтверждает оригинал.':'Проверь запись перед выбором версии.'
+ note=t.error?text(t.error):chosen?'Выбор сохранён для этого трека.':t.mark!=null?'Сравни фрагменты вокруг отметки. Длительность сама по себе не подтверждает оригинал.':'Проверь запись перед выбором версии.'
  }
  const searchState=Object.entries(t.providers||{}).map(([name,result])=>
   '<span class="'+(result.error?'amber':'')+'">'+text(name)+' · '+(result.error?text(result.error):result.count)+'</span>').join(' / ');
