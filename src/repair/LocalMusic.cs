@@ -19,8 +19,8 @@ internal static partial class SpotifyModRepair
         if (musicWorker != null) return;
         var folder = Path.GetDirectoryName(Output);
         Directory.CreateDirectory(folder);
-        if (File.Exists(Output)) lastReport = ReadPreviousReport();
-        musicWorker = new Thread(() => WatchMusic(folder)) { IsBackground = true };
+        bool useReplacements = File.Exists(Config) && Enabled("extensions", "replacements.js");
+        musicWorker = new Thread(() => WatchMusic(folder, useReplacements)) { IsBackground = true };
         musicWorker.SetApartmentState(ApartmentState.STA);
         musicWorker.Start();
         refreshMusic.Set();
@@ -35,9 +35,12 @@ internal static partial class SpotifyModRepair
             refreshMusic.Set();
     }
 
-    static void WatchMusic(string folder)
+    static void WatchMusic(string folder, bool useReplacements)
     {
-        while (refreshMusic.WaitOne())
+        long version = -1;
+        TrackInfo[] pending = null;
+        bool unavailable = false;
+        while (true)
         {
             try
             {
@@ -61,11 +64,37 @@ internal static partial class SpotifyModRepair
                     musicWatcher.EnableRaisingEvents = true;
                 }
                 // Перенос всей папки или копирование альбома даёт серию событий.
-                while (refreshMusic.WaitOne(1200)) { }
+                bool changed = refreshMusic.WaitOne(useReplacements ? 5000 : Timeout.Infinite);
+                if (changed) while (refreshMusic.WaitOne(1200)) { }
                 var report = Volatile.Read(ref lastReport);
-                if (report == null) continue;
+                if (useReplacements)
+                {
+                    try
+                    {
+                        var fresh = ReadReplacements(ref version);
+                        if (unavailable)
+                        {
+                            Log("Получены актуальные статусы замен для TXT.");
+                            // Во время ожидания мог поступить новый отчёт о серых треках.
+                            changed = true;
+                        }
+                        unavailable = false;
+                        if (fresh == null && !changed) continue;
+                        if (fresh != null) pending = fresh;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!unavailable) Log("TXT сохранён без изменений. Ожидание статусов замен. " + ex.GetType().Name);
+                        unavailable = true;
+                        version = -1;
+                        continue;
+                    }
+                }
+                else pending = report == null ? null : report.details;
+                if (pending == null) continue;
                 var index = LocalMusic.Scan(folder);
-                if (report == Volatile.Read(ref lastReport)) WriteFilteredReport(report, index);
+                if (report == Volatile.Read(ref lastReport))
+                    WriteFilteredReport(changed ? report : null, index, pending);
             }
             catch (Exception ex)
             {
@@ -116,11 +145,13 @@ internal sealed class LocalMusic
         return String.Join("\u001f", names) + "\u001e" + title;
     }
 
-    public bool Contains(string line)
+    public static string Identity(string line)
     {
         int split = line.IndexOf(" — ", StringComparison.Ordinal);
-        return split > 0 && keys.Contains(Key(line.Substring(0, split), line.Substring(split + 3)));
+        return split > 0 ? Key(line.Substring(0, split), line.Substring(split + 3)) : Normal(line);
     }
+
+    public bool Contains(string line) { return keys.Contains(Identity(line)); }
 
     static string Property(dynamic item, string name)
     {

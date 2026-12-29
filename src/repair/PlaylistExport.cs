@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 
@@ -21,6 +24,7 @@ internal static partial class SpotifyModRepair
     public sealed class TrackInfo
     {
         public string line { get; set; }
+        public string uri { get; set; }
         public string album { get; set; }
         public int ms { get; set; }
     }
@@ -139,47 +143,109 @@ internal static partial class SpotifyModRepair
         refreshMusic.Set();
     }
 
-    static LibraryReport ReadPreviousReport()
+    public sealed class ReplacementVariant
     {
-        // Суффикс с источником служит только для чтения и не входит в ключ песни.
-        var r = new LibraryReport { lines = File.ReadAllLines(Output)
-            .Select(line => line.Split('\t')[0]).ToArray() };
-        var source = Path.Combine(Local, "SpotifyModRepair", "SoundCloud", "spotify.json");
-        if (!File.Exists(source)) return r;
-        try
+        public string kind { get; set; }
+    }
+
+    public sealed class ReplacementRow
+    {
+        public string uri { get; set; }
+        public string title { get; set; }
+        public string artist { get; set; }
+        public string status { get; set; }
+        public ReplacementVariant[] variants { get; set; }
+    }
+
+    public sealed class ReplacementSnapshot
+    {
+        public bool same { get; set; }
+        public long version { get; set; }
+        public int size { get; set; }
+        public ReplacementRow[] rows { get; set; }
+    }
+
+    static readonly Regex SpotifyUri = new Regex(@"\Aspotify:track:([A-Za-z0-9]{22})\z");
+    static readonly HashSet<string> Confirmed = new HashSet<string>(StringComparer.Ordinal) {
+        "warn", "approved", "done"
+    };
+
+    static TrackInfo[] PendingTracks(ReplacementSnapshot snapshot)
+    {
+        if (snapshot == null || snapshot.rows == null || snapshot.size < 1 || snapshot.version < 1)
+            throw new InvalidDataException("Нет полного снимка медиатеки");
+        var tracks = new List<TrackInfo>();
+        foreach (var row in snapshot.rows)
         {
-            var json = new JavaScriptSerializer { MaxJsonLength = Limit };
-            var data = json.Deserialize<System.Collections.Generic.Dictionary<string, TrackInfo>>(File.ReadAllText(source));
-            if (r.lines.All(line => data.ContainsKey(line) && data[line] != null))
-                r.details = r.lines.Select(line => new TrackInfo {
-                    line = line, album = data[line].album, ms = data[line].ms
-                }).ToArray();
+            if (row == null || String.IsNullOrWhiteSpace(row.status) || !SpotifyUri.IsMatch(row.uri ?? "") ||
+                String.IsNullOrWhiteSpace(row.artist) || String.IsNullOrWhiteSpace(row.title))
+                throw new InvalidDataException("Неполная строка модуля замен");
+            if (Confirmed.Contains(row.status)) continue;
+            // Модуль узнаёт привязанный или переименованный файл даже при разных тегах.
+            if (row.variants != null && row.variants.Any(v => v != null && v.kind == "local")) continue;
+            tracks.Add(new TrackInfo { line = row.artist + " — " + row.title, uri = row.uri });
         }
-        catch (Exception ex) { Log("Не прочитаны сохранённые длительности. " + ex.GetType().Name); }
-        return r;
+        return tracks.ToArray();
     }
 
-    static string[] WithSources(string[] lines)
+    // Запрашиваем только изменения. При недоступной службе не затираем готовый TXT.
+    static TrackInfo[] ReadReplacements(ref long version)
     {
-        var source = Path.Combine(Local, "SpotifyModRepair", "SoundCloud", "sources.json");
-        if (!File.Exists(source)) return lines;
-        var json = new JavaScriptSerializer { MaxJsonLength = Limit * 4 };
-        var sources = json.Deserialize<System.Collections.Generic.Dictionary<string, string>>(File.ReadAllText(source));
-        return lines.Select(line => {
-            string value;
-            if (!sources.TryGetValue(line, out value) || String.IsNullOrEmpty(value) || value.Any(Char.IsControl))
-                value = "SoundCloud · ожидает проверки";
-            return line + "\t| " + value;
-        }).ToArray();
+        var keyFile = Path.Combine(Local, "SpotifyModRepair", "Replacements", "local.key");
+        Guid key;
+        if (!Guid.TryParseExact(File.ReadAllText(keyFile).Trim(), "N", out key)) throw new InvalidDataException();
+        var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:49838/" + key.ToString("N") + "/status");
+        request.Method = "POST";
+        request.Proxy = null;
+        request.AllowAutoRedirect = false;
+        request.Timeout = request.ReadWriteTimeout = 3000;
+        request.Headers["Origin"] = Origin;
+        request.ContentType = "application/json";
+        request.ServicePoint.Expect100Continue = false;
+        var body = Encoding.UTF8.GetBytes("{\"version\":" + version.ToString(CultureInfo.InvariantCulture) + "}");
+        request.ContentLength = body.Length;
+        using (var stream = request.GetRequestStream()) stream.Write(body, 0, body.Length);
+        using (var response = request.GetResponse())
+        using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+        {
+            var json = new JavaScriptSerializer { MaxJsonLength = Limit * 16, RecursionLimit = 12 };
+            var snapshot = json.Deserialize<ReplacementSnapshot>(reader.ReadToEnd());
+            if (snapshot != null && snapshot.same) return null;
+            var tracks = PendingTracks(snapshot);
+            version = snapshot.version;
+            return tracks;
+        }
     }
 
-    static void WriteFilteredReport(LibraryReport r, LocalMusic index)
+    static string[] SpotifyLines(TrackInfo[] tracks, LocalMusic index, HashSet<string> skipped)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<TrackInfo>();
+        foreach (var track in tracks)
+        {
+            if (track == null || String.IsNullOrWhiteSpace(track.line) || track.line.Any(Char.IsControl))
+                throw new InvalidDataException("Нет названия трека");
+            var match = SpotifyUri.Match(track.uri ?? "");
+            if (!match.Success || skipped.Contains(track.line) || index.Contains(track.line)) continue;
+            var id = match.Groups[1].Value;
+            if (ids.Contains(id) || !seen.Add(LocalMusic.Identity(track.line))) continue;
+            ids.Add(id);
+            result.Add(track);
+        }
+        // Сортируем только подписи, чтобы суффикс ссылки не менял порядок версий.
+        return result.OrderBy(t => t.line, StringComparer.Create(CultureInfo.GetCultureInfo("ru-RU"), true))
+            .Select(t => t.line + "\t| https://open.spotify.com/track/" + t.uri.Substring("spotify:track:".Length))
+            .ToArray();
+    }
+
+    static void WriteFilteredReport(LibraryReport r, LocalMusic index, TrackInfo[] tracks)
     {
         var ignores = Path.Combine(Local, "SpotifyModRepair", "ignored-tracks.txt");
-        var skipped = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var skipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (File.Exists(ignores)) skipped.UnionWith(File.ReadLines(ignores).Select(line => line.Trim()));
-        var lines = r.lines.Where(line => !skipped.Contains(line) && !index.Contains(line)).ToArray();
-        var text = String.Join("\r\n", WithSources(lines)) + (lines.Length == 0 ? "" : "\r\n");
+        var lines = SpotifyLines(tracks, index, skipped);
+        var text = String.Join("\r\n", lines) + (lines.Length == 0 ? "" : "\r\n");
         var changed = !File.Exists(Output) || File.ReadAllText(Output) != text;
         if (changed)
         {
@@ -193,14 +259,15 @@ internal static partial class SpotifyModRepair
             }
             finally { if (File.Exists(tmp)) File.Delete(tmp); }
         }
-        if (r.ok) Log(String.Format("Любимых {0}, из них недоступно {1}. Своих плейлистов {2} из {3}. " +
+        if (r != null && r.ok) Log(String.Format("Любимых {0}, из них недоступно {1}. Своих плейлистов {2} из {3}. " +
             "Проверено позиций с музыкой {4}, недоступно {5}, без повторов {6}, без названия {7}.",
             r.liked, r.likedGrey, r.done, r.total, r.tracks, r.grey, r.lines.Length, r.unnamed));
-        Log(String.Format("Список {0}. Аудиофайлов {1}, с тегами {2}, исключено строк {3}, в TXT осталось {4}.",
-            changed ? "обновлён" : "без изменений", index.Count, index.Tagged, r.lines.Length - lines.Length, lines.Length));
-        if (r.details != null)
+        Log(String.Format("Список Spotify {0}. Аудиофайлов {1}, с тегами {2}, кандидатов {3}, в TXT осталось {4}.",
+            changed ? "обновлён" : "без изменений", index.Count, index.Tagged, tracks.Length, lines.Length));
+        // Отчёт SoundCloud по-прежнему формируется отдельно и только для серых треков.
+        if (r != null && r.details != null)
         {
-            try { UpdateCatalog(r, lines); }
+            try { UpdateCatalog(r, r.lines.Where(line => !skipped.Contains(line) && !index.Contains(line)).ToArray()); }
             catch (Exception ex) { Log("Не удалось запустить сверку с SoundCloud. " + ex.GetType().Name); }
         }
     }

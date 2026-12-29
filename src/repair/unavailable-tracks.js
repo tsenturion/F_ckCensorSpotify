@@ -98,6 +98,7 @@
                 // Не объединяем ремиксы и разные названия одного исполнителя.
                 const key = JSON.stringify([normalize(title), [...new Set(artists.map(normalize))].sort()]);
                 if (!unique.has(key)) unique.set(key, {
+                    uri: item.uri,
                     line: [...(artists.length ? [artists.join(', ')] : []), title].join(' — '),
                     album: clean(item.album?.name),
                     ms: Number(item.duration?.milliseconds ?? item.duration?.totalMilliseconds ?? item.durationMs) || 0
@@ -111,7 +112,7 @@
         report.details = [...unique.values()];
         report.lines = [...new Set(report.details.map(item => item.line))].sort(order.compare);
         report.ok = true;
-        // Модуль замен получает и доступные записи. Состав старого TXT не меняется.
+        // В модуле замен учитываются и отмеченные пользователем доступные записи.
         if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
             window.dispatchEvent(new CustomEvent('replacements-library', { detail:[...catalog.values()] }));
         }
