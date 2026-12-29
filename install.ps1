@@ -1,4 +1,4 @@
-﻿# F_ckCensorSpotify — установщик для Windows 10/11 x64.
+# F_ckCensorSpotify — установщик для Windows 10/11 x64.
 # Запускается из INSTALL.bat в обычной учётной записи (без прав администратора).
 param(
   [switch]$SkipSpotify,
@@ -25,7 +25,7 @@ $Ini = Join-Path $env:APPDATA 'spicetify\config-xpui.ini'
 $SpExtensions = Join-Path $env:APPDATA 'spicetify\Extensions'
 $LiveExtensions = Join-Path $env:APPDATA 'Spotify\Apps\xpui\extensions'
 $OurExtensions = @('adblock.js', 'replacements.js', 'spotify-ad-guard.js', 'unavailable-tracks.js')
-$ProjectVersion = '1.0.0'
+$ProjectVersion = '1.1.0'
 $BootstrapDir = $null
 
 function Say([string]$text) { Write-Host "== $text" -ForegroundColor Cyan }
@@ -153,6 +153,7 @@ try {
       'src\repair\SpotifyModRepair.exe',
       'src\repair\deploy-replacements.py',
       'src\repair\replacements\service.py',
+      'src\repair\replacements\reference_audio.py',
       'src\repair\replacements\replacements.js',
       'src\repair\unavailable-tracks.js',
       'src\extensions\adblock.js',
@@ -408,15 +409,36 @@ try {
     Say 'Расширения подключены.'
   }
 
-  # --- ярлыки и автозапуск ---
+  # --- запуск помощника вместе с Spotify ---
   $exe = Join-Path $AppDir 'SpotifyModRepair.exe'
   if (-not (Test-Path -LiteralPath $exe)) { Die "Не найден $exe после установки." }
   $startup = [Environment]::GetFolderPath('Startup')
   $desktop = [Environment]::GetFolderPath('Desktop')
-  New-Item -ItemType Directory -Path $startup -Force | Out-Null
-  New-Shortcut (Join-Path $startup 'F_ckCensorSpotify.lnk') $exe '--watch' $AppDir 'F_ckCensorSpotify: ждать Spotify и поддерживать замены'
+  $shell = New-Object -ComObject WScript.Shell
+  foreach ($name in 'F_ckCensorSpotify.lnk','SoundCloud Downloads.lnk') {
+    $oldLink = Join-Path $startup $name
+    if (-not (Test-Path -LiteralPath $oldLink)) { continue }
+    $link = $shell.CreateShortcut($oldLink)
+    if ($link.TargetPath -eq $exe -or $link.Arguments.Contains((Join-Path $AppDir 'SoundCloud\download.py'))) {
+      Remove-Item -LiteralPath $oldLink
+    }
+  }
   New-Shortcut (Join-Path $desktop 'F_ckCensorSpotify.lnk') $exe '--launch' $AppDir 'Открыть Spotify с F_ckCensorSpotify'
-  Say 'Созданы ярлык на рабочем столе и автозапуск при входе в Windows.'
+  $spotifyPath = Join-Path $env:APPDATA 'Spotify\Spotify.exe'
+  foreach ($folder in $desktop,([Environment]::GetFolderPath('Programs')),
+           (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')) {
+    $path = Join-Path $folder 'Spotify.lnk'
+    if (-not (Test-Path -LiteralPath $path)) { continue }
+    $link = $shell.CreateShortcut($path)
+    if ($link.TargetPath -eq $spotifyPath -and -not $link.Arguments) {
+      $link.TargetPath = $exe
+      $link.Arguments = '--launch'
+      $link.WorkingDirectory = $AppDir
+      $link.IconLocation = "$spotifyPath,0"
+      $link.Save()
+    }
+  }
+  Say 'Помощник работает вместе со Spotify, в том числе в трее.'
 
   # --- дополнительный модуль SoundCloud ---
   if ($WithSoundCloud) {
@@ -445,22 +467,17 @@ try {
             Copy-Item -LiteralPath (Join-Path $scSource $from) -Destination $to -Force
           }
         }
-        $pythonw = Join-Path (Split-Path -Parent $python) 'pythonw.exe'
-        if (-not (Test-Path -LiteralPath $pythonw)) { $pythonw = $python }
-        New-Shortcut (Join-Path $startup 'SoundCloud Downloads.lnk') $pythonw ('-I -B -X utf8 "' + (Join-Path $scDir 'download.py') + '" --watch') $scDir 'F_ckCensorSpotify: загрузка подтверждённых треков SoundCloud'
-        Start-Process -FilePath $pythonw -ArgumentList ('-I -B -X utf8 "' + (Join-Path $scDir 'download.py') + '" --watch') -WorkingDirectory $scDir -WindowStyle Hidden
         Say 'Модуль SoundCloud установлен.'
       }
     }
   }
 
   # --- запуск ---
-  Say 'Запускаю фоновый помощник F_ckCensorSpotify…'
-  Start-Process -FilePath $exe -ArgumentList '--watch' -WorkingDirectory $AppDir -WindowStyle Hidden
-  Start-Sleep -Milliseconds 1200
-  if (-not $NoLaunch -and $spot -and -not (Get-Process Spotify -ErrorAction SilentlyContinue)) {
-    Say 'Запускаю Spotify…'
-    Start-Process -FilePath $spot | Out-Null
+  if (Get-Process Spotify -ErrorAction SilentlyContinue) {
+    Start-Process -FilePath $exe -WorkingDirectory $AppDir -WindowStyle Hidden
+  } elseif (-not $NoLaunch -and $spot) {
+    Say 'Запускаю Spotify вместе с помощником…'
+    Start-Process -FilePath $exe -ArgumentList '--launch' -WorkingDirectory $AppDir -WindowStyle Hidden
   }
 
   Write-Host ''

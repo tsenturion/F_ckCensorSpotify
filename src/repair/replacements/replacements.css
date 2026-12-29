@@ -82,6 +82,7 @@
 #rpl-room .stamp{color:var(--amber);background:#ffbb4419;font-weight:700;padding:4px 9px;border-radius:6px;font-size:13px}
 #rpl-room .box{border-radius:10px;border:1px solid #ffffff0f;background:#222;padding:14px}
 #rpl-room .box.alt{background:#1a2c22;border-color:#317745}
+#rpl-room .linkBox{margin-top:10px;background:#1c271f;border-color:#2e4a37}
 #rpl-room .version{font-size:15px}
 #rpl-room .desc{font-size:13px;color:#c5c5c5;margin-top:6px;overflow-wrap:anywhere;line-height:1.4}
 #rpl-room .play{height:31px;width:31px;flex:none;border-radius:50%;background:#fff;color:#111}
@@ -138,3 +139,21 @@ body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-current .main-track
 body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-trackList-rowMarker::before{content:attr(data-rpl-number);display:block;font-variant-numeric:tabular-nums}
 body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-trackList-rowMarker{color:var(--text-subdued,#b3b3b3)!important}
 body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-trackList-rowMainContentTitle{color:var(--text-base,#fff)!important}
+
+#rpl-room .sources{margin:0 0 14px;padding:8px 12px;border-radius:8px;background:#ffffff09;font-size:12px;color:#c5c5c5}
+#rpl-room .sources summary{cursor:pointer;font-weight:600}
+#rpl-room .sourceLine{margin-top:8px;line-height:1.55}
+#rpl-room .status.unverified{color:var(--amber)}
+#rpl-room .status.approved{color:var(--green)}
+#rpl-room .status.blocked{color:#bababa}
+#rpl-room .file{width:100%;text-align:left;padding:9px 10px;border-radius:6px;gap:12px}
+#rpl-room .file:hover{background:#ffffff18}
+#rpl-room .fileList{font-size:13px}
+
+#rpl-toast{position:fixed;left:50%;bottom:108px;transform:translateX(-50%);z-index:1100;max-width:min(620px,85vw);padding:11px 17px;border-radius:9px;background:#edfaf0;color:#14251d;box-shadow:0 6px 26px #0007;font-size:14px;font-weight:600;pointer-events:none;overflow-wrap:anywhere}
+#rpl-toast.error{color:#402817;background:#ffe4ba}
+#rpl-room .sources[open]{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));column-gap:12px}
+#rpl-room .sources summary{grid-column:1/-1}
+#rpl-room .entry>.row{overflow:hidden}
+#rpl-room .decision{gap:6px}
+#rpl-room.narrow .head{gap:9px}

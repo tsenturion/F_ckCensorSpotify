@@ -1,6 +1,7 @@
 """Проверки модуля замен: живой реестр, выбор версии и выдача аудио."""
 import contextlib
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import registry  # noqa: E402
+import reference_audio  # noqa: E402
 import service  # noqa: E402
 
 
@@ -108,6 +110,65 @@ class RegistryTests(unittest.TestCase):
         self.assertIsNone(idx.match({'uri': 'spotify:track:' + 'B' * 22,
                                      'title': 'Точный трек', 'artist': 'Точный Исполнитель', 'ms': 180000}))
 
+
+class IndexUpdateTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.index=Path(tmp.name)/'registry.json'
+        self.bucket='FkCensorData_01'
+        self.date='2026-01-02T00:00:00Z'
+        self.pushed='2026-01-03T00:00:00Z'
+        self.matches=json.dumps([{'spotify_id':'A'*22,'yandex_id':'111'}])
+        self.repo_down=False
+        self.catalog=json.dumps(catalog(self.bucket))
+        self.etag='M1'
+
+    def fetch(self,url,etag=None):
+        if url==registry.MATCHES:
+            return self.matches,self.etag
+        if url==registry.REPOS:
+            if self.repo_down:
+                raise TimeoutError()
+            return json.dumps([dict(name='FkCensorData',pushed_at='base'),
+                               dict(name=self.bucket,pushed_at=self.pushed)]),'R'
+        if url.endswith('list_v2.json'):
+            return self.catalog,'L'+self.etag
+        if url.endswith('README.md'):
+            return 'Таблица','T'+self.etag
+        self.assertIn('commits?path=tracks%2F111',url)
+        return json.dumps([{'commit':{'committer':{'date':self.date}}}]),'H'
+
+    def update(self,previous):
+        with mock.patch.object(registry,'INDEX',self.index),mock.patch.object(registry,'fetch',self.fetch):
+            return registry.refresh(previous,lambda _:None,{'111'})
+
+    def test_rejected_etags_and_partial_failure(self):
+        old=self.update({})
+        self.etag='M2'
+        self.repo_down=True
+        self.matches='{'
+        self.catalog='{}'
+        new=self.update(old)
+        self.assertTrue(new['failed'])
+        self.assertEqual(new['etags'],old['etags'])
+        self.assertEqual(new['exact'],old['exact'])
+        self.assertEqual(new['rows'],old['rows'])
+        self.assertTrue(all(s['error'] for s in new['sources'].values()))
+        self.assertEqual(registry.load(self.index,{}),new)
+
+    def test_change_without_version_and_reinstall(self):
+        first=self.update({})
+        self.pushed='2026-01-04T00:00:00Z'
+        second=self.update(first)
+        self.assertFalse(second['history']['111']['change'])
+        self.date=self.pushed='2026-01-05T00:00:00Z'
+        new=self.update(second)
+        self.assertEqual(new['history']['111']['change'],self.date)
+        import runpy
+        deploy=runpy.run_path(str(HERE.parent/'deploy-replacements.py'))
+        deploy['install_seed'](HERE/'registry.json', self.index)
+        self.assertEqual(registry.load(self.index,{}),new)
 
 class FakeResponse:
     def __init__(self, data):
@@ -206,7 +267,8 @@ class LibraryTests(unittest.TestCase):
         self.temp.cleanup()
 
     def make_library(self):
-        lib = object.__new__(service.Library)
+        with mock.patch.object(registry, 'INDEX', self.root/'registry.json'):
+            lib = service.Library()
         lib.idx = registry.Registry({
             'checked': 1,
             'repos': {'FkCensorData_22': '2026-12-09T18:15:36Z'},
@@ -229,6 +291,7 @@ class LibraryTests(unittest.TestCase):
                                   'ms': 180000, 'sig': (1, 1)}}
         lib.legacy = {}
         lib.notices, lib.candidates, lib.catalog = {}, {}, {}
+        lib.approving = set()
         lib.rows, lib.refreshed, lib.version, lib.failed, lib.active = [], 0, 0, False, ''
         lib.rebuild()
         return lib
@@ -246,8 +309,8 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(marked['variants'][0]['ms'], 180000)
         self.assertEqual(marked['chosen'], '')
         unavailable = self.row(URI2)
-        self.assertEqual(unavailable['status'], 'done')
-        self.assertEqual(unavailable['chosen'], 'fcensor:111@7')
+        self.assertEqual(unavailable['status'], 'unverified')
+        self.assertEqual(unavailable['chosen'], 'fcensor:111@7|FkCensorData_22|')
         self.assertEqual(unavailable['variants'][0]['kind'], 'fcensor')
         self.assertIn('local', [v['kind'] for v in unavailable['variants']])
         kinds = {v['kind'] for v in unavailable['variants']}
@@ -255,9 +318,11 @@ class LibraryTests(unittest.TestCase):
         self.assertIn('fcensor', kinds)
 
     def test_select_latest_version_and_dynamic_registry_invalidation(self):
-        self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@7'})
+        self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|'})
+        self.assertEqual(self.row(URI1)['status'], 'unverified')
+        service.command(self.lib,'playback',{'uri':URI1, 'key':self.row(URI1)['chosen']})
         self.assertEqual(self.row(URI1)['status'], 'done')
-        self.assertEqual(self.row(URI1)['chosen'], 'fcensor:111@7')
+        self.assertEqual(self.row(URI1)['chosen'], 'fcensor:111@7|FkCensorData_22|')
         self.assertTrue((self.root / 'marks.json').exists())
         # Хранилище выпустило новую версию: прежний выбор больше не считается готовым.
         self.lib.idx = registry.Registry({
@@ -270,9 +335,93 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(row['status'], 'compare')
         self.assertEqual(row['chosen'], '')
         self.assertTrue(row['stale'])
-        self.assertIn('fcensor:111@8', [v['id'] for v in row['variants']])
-        self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@8'})
-        self.assertEqual(self.row(URI1)['chosen'], 'fcensor:111@8')
+        self.assertIn('fcensor:111@8|FkCensorData_22|', [v['id'] for v in row['variants']])
+        self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@8|FkCensorData_22|'})
+        self.assertEqual(self.row(URI1)['chosen'], 'fcensor:111@8|FkCensorData_22|')
+
+    def test_manual_local_wins_and_retry_keeps_it(self):
+        self.lib.action('select', {'uri':URI1,'id':'file:test-local'})
+        self.lib.idx.data['rows']['111']['v']='8'
+        self.lib.rebuild()
+        self.assertEqual(self.row(URI1)['chosen'],'file:test-local')
+        self.assertFalse(self.row(URI1)['stale'])
+        self.lib.action('retry',{'uri':URI1})
+        self.assertEqual(self.lib.pending()[0], URI1)
+        self.assertEqual(self.row(URI1)['chosen'],'file:test-local')
+        self.lib.action('block',{'uri':URI1})
+        self.assertEqual(self.row(URI1)['chosen'],'')
+        self.lib.action('allow',{'uri':URI1})
+        self.assertEqual(self.row(URI1)['chosen'],'file:test-local')
+
+    def test_bind_unrelated_file_and_undo(self):
+        path=self.music/'другая запись.mp3'
+        path.write_bytes(b'placeholder')
+        self.lib.local[path]=dict(id='file:alt',title='Без тегов',artist='Нет',ms=125000,
+            sig=(path.stat().st_mtime_ns,path.stat().st_size))
+        self.assertEqual(len(service.command(self.lib,'files',{})['files']),2)
+        self.lib.action('bind',{'uri':URI1,'id':'file:alt'})
+        self.assertEqual(self.row(URI1)['chosen'],'file:alt')
+        self.lib.idx=registry.Registry({})
+        self.lib.rebuild()
+        self.assertEqual(self.row(URI1)['chosen'],'file:alt')
+        self.lib.action('reset',{'uri':URI1})
+        self.assertFalse(self.row(URI1)['chosen'])
+
+    def test_storage_and_file_revisions(self):
+        chosen=self.row(URI1)['variants'][0]['id']
+        self.lib.action('select',{'uri':URI1,'id':chosen})
+        data=self.lib.idx.data
+        data['repos']['FkCensorData_22']='new'
+        self.lib.rebuild()
+        self.assertEqual(self.row(URI1)['chosen'],chosen)
+        self.assertFalse(self.row(URI1)['record'].get('verifiedDate'))
+        data['history']={'111':dict(bucket='FkCensorData_22',v='7',modified='first',pushed='new')}
+        self.lib.rebuild()
+        self.assertEqual(self.row(URI1)['chosen'],chosen)
+        data['history']['111'].update(change='second',modified='second')
+        self.lib.rebuild()
+        self.assertTrue(self.row(URI1)['stale'])
+        self.assertFalse(self.row(URI1)['chosen'])
+        self.assertEqual(self.row(URI2)['chosen'],'file:test-local')
+        with self.assertRaises(ValueError):
+            self.lib.action('select',{'uri':URI1,'id':chosen})
+        self.lib.action('select',{'uri':URI1,'id':self.row(URI1)['variants'][0]['id']})
+        self.assertTrue(self.row(URI1)['chosen'])
+        data['rows']['111']['bucket']='FkCensorData_21'
+        self.lib.rebuild()
+        self.assertTrue(self.row(URI1)['stale'])
+
+    def test_diff_duration_requires_review_and_accepts_explicit_choice(self):
+        self.lib.all[URI2]['ms']=130000
+        self.lib.rebuild()
+        row=self.row(URI2)
+        self.assertTrue(row['record']['review'])
+        self.assertEqual(row['status'],'compare')
+        self.assertFalse(row['chosen'])
+        self.lib.action('select',{'uri':URI2,'id':row['variants'][0]['id']})
+        self.assertTrue(self.row(URI2)['chosen'])
+
+    def test_flag_new_track_is_idempotent(self):
+        uri='spotify:track:'+'Z'*22
+        body={'uri':uri,'track':library_track(uri,'Не из каталога','Кто-то',True),'ms':97000}
+        self.lib.action('mark',body)
+        self.lib.action('mark',dict(body,ms=120000))
+        self.assertEqual(self.row(uri)['mark'],97000)
+        self.lib.action('mark',dict(body,wrong=True,changeReason=True,ms=None))
+        self.assertEqual(self.row(uri)['reason'],'Другая запись')
+        self.assertEqual(self.row(uri)['mark'],97000)
+        self.lib.action('clear',body)
+        self.assertNotIn(uri,self.lib.catalog)
+
+    def test_refresh_throttle(self):
+        service.SYNC.clear()
+        try:
+            self.assertTrue(service.command(self.lib,'refresh',{})['accepted'])
+            self.assertTrue(service.command(self.lib,'refresh',{})['busy'])
+            service.SYNC.clear()
+            self.assertTrue(service.command(self.lib,'refresh',{})['wait'])
+        finally:
+            service.SYNC.clear()
 
     def test_reference_cannot_be_selected_or_played(self):
         ref = next(v for v in self.displayed_variants(URI1) if v['kind'] == 'reference')
@@ -283,18 +432,170 @@ class LibraryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             service.audio(self.lib, {'uri': URI1, 'id': ref['id'], 'clip': True, 'start': 0})
 
+    def add_full_reference(self, uri, url):
+        self.lib.all[uri]['ms'] = 12000
+        self.lib.marks[uri]['results'] = [{
+            'source': 'SoundCloud' if 'soundcloud.com' in url else 'Яндекс Музыка',
+            'title': 'Тестовый трек', 'artist': 'Тестовый Исполнитель', 'ms': 12000, 'url': url,
+        }]
+        self.lib.rebuild()
+        return next(v for v in self.displayed_variants(uri) if v['id'] == url)
+
+    def fake_download(self, variant, track, destination, **kwargs):
+        destination.mkdir(parents=True, exist_ok=True)
+        target = destination / 'full.mp3'
+        shutil.copyfile(self.mp3, target)
+        return target
+
+    def test_reference_full_download_marks_approved_and_then_done(self):
+        url = 'https://soundcloud.com/test/full'
+        ref = self.add_full_reference(URI1, url)
+        self.assertTrue(ref['full'])
+
+        with mock.patch.object(service.reference_audio, 'download', side_effect=self.fake_download) as download:
+            service.command(self.lib, 'approve', {'uri': URI1, 'id': url})
+        download.assert_called_once()
+        row = self.row(URI1)
+        self.assertEqual(row['status'], 'approved')
+        self.assertEqual(row['approved'], url)
+        self.assertEqual(row['bookmark'], url)
+        self.assertTrue(row['chosen'].startswith('file:'))
+        self.assertEqual(row['variants'][0]['kind'], 'local')
+        self.assertEqual(row['variants'][0]['ms'], 12000)
+        self.assertIn(url, [v['id'] for v in row['variants']])
+        mark = self.lib.marks[URI1]
+        self.assertEqual(mark['approved'], url)
+        self.assertIn('downloads', mark)
+        self.assertTrue((self.music / 'Замены' / 'full.mp3').is_file())
+        self.assertEqual(self.lib.approving, set())
+
+        local = next(v for v in row['variants'] if v['id'] == row['chosen'])
+        service.command(self.lib, 'playback', {'uri': URI1, 'key': local['key']})
+        row = self.row(URI1)
+        self.assertEqual(row['status'], 'done')
+        self.assertEqual(row['approved'], url)
+        self.assertEqual(row['bookmark'], url)
+
+    def test_reference_download_does_not_overwrite_other_saved_link(self):
+        saved = 'https://music.yandex.ru/album/24309339/track/109739732'
+        url = 'https://soundcloud.com/test/full'
+        self.lib.all[URI1]['ms'] = 12000
+        self.lib.marks[URI1]['bookmark'] = saved
+        self.lib.marks[URI1]['results'] = [
+            {'source': 'Яндекс Музыка', 'title': 'Тестовый трек', 'artist': 'Тестовый Исполнитель',
+             'ms': 12000, 'url': saved},
+            {'source': 'SoundCloud', 'title': 'Тестовый трек', 'artist': 'Тестовый Исполнитель',
+             'ms': 12000, 'url': url},
+        ]
+        self.lib.rebuild()
+        with mock.patch.object(service.reference_audio, 'download', side_effect=self.fake_download):
+            service.command(self.lib, 'approve', {'uri': URI1, 'id': url})
+        row = self.row(URI1)
+        self.assertEqual(row['status'], 'approved')
+        self.assertEqual(row['approved'], url)
+        self.assertEqual(row['bookmark'], saved)
+        self.assertIn(saved, [v['id'] for v in row['variants']])
+        self.assertIn(url, [v['id'] for v in row['variants']])
+
+    def test_reference_preview_failure_does_not_change_status(self):
+        url = 'https://music.yandex.ru/album/24309339/track/109739732'
+        self.add_full_reference(URI1, url)
+        before = json.loads(json.dumps(self.lib.marks[URI1], ensure_ascii=False))
+        with mock.patch.object(
+            service.reference_audio, 'download',
+            side_effect=reference_audio.ReferenceError(reference_audio.PREVIEW_ERROR),
+        ):
+            with self.assertRaises(reference_audio.ReferenceError) as caught:
+                service.command(self.lib, 'approve', {'uri': URI1, 'id': url})
+        self.assertEqual(str(caught.exception), reference_audio.PREVIEW_ERROR)
+        self.assertEqual(self.lib.marks[URI1], before)
+        row = self.row(URI1)
+        self.assertEqual(row['status'], 'compare')
+        self.assertEqual(row['chosen'], '')
+        self.assertEqual(row['approved'], '')
+        self.assertFalse((self.music / 'Замены').exists())
+        self.assertEqual(self.lib.approving, set())
+
+    def test_rejected_reference_keeps_saved_link(self):
+        url = 'https://music.yandex.ru/album/1/track/109739732'
+        self.add_full_reference(URI1, url)
+        self.lib.action('remember', {'uri': URI1, 'id': url})
+        self.assertEqual(self.row(URI1)['bookmark'], url)
+        self.lib.action('reject', {'uri': URI1, 'id': url})
+        row = self.row(URI1)
+        self.assertEqual(row['bookmark'], url)
+        self.assertNotIn(url, [v['id'] for v in row['variants']])
+        self.assertEqual(self.lib.marks[URI1]['bookmark'], url)
+
+    def test_full_kind_excludes_cards_without_full_audio(self):
+        self.assertEqual(reference_audio.full_kind('https://music.yandex.ru/album/1/track/2'), 'yandex')
+        self.assertEqual(reference_audio.full_kind('https://soundcloud.com/test/full'), 'soundcloud')
+        self.assertEqual(reference_audio.full_kind('https://music.apple.com/us/song/x/1'), '')
+        self.assertEqual(reference_audio.full_kind('https://musicbrainz.org/recording/1'), '')
+
+    def test_yandex_preview_is_rejected_without_downloading_audio(self):
+        destination = self.root / 'references'
+        payload = {'result': [{
+            'codec': 'mp3', 'preview': True, 'bitrateInKbps': 128,
+            'downloadInfoUrl': 'https://api.music.yandex.net/get-mp3/test',
+        }]}
+        track = {'artist': 'Исполнитель', 'title': 'Трек', 'ms': 180000}
+        with mock.patch.object(
+            reference_audio, '_fetch',
+            return_value=(json.dumps(payload).encode(), 'application/json'),
+        ) as fetch:
+            with self.assertRaises(reference_audio.ReferenceError) as caught:
+                reference_audio.download(
+                    {'url': 'https://music.yandex.ru/track/109739732'}, track, destination,
+                    ffmpeg=service.FFMPEG, ffprobe=service.FFPROBE,
+                )
+        self.assertEqual(str(caught.exception), reference_audio.PREVIEW_ERROR)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertFalse(destination.exists())
+
+    def test_yandex_full_public_download_is_tagged_and_checked(self):
+        destination = self.root / 'references'
+        payload = {'result': [{
+            'codec': 'mp3', 'preview': False, 'bitrateInKbps': 320,
+            'downloadInfoUrl': 'https://api.music.yandex.net/get-mp3/test?sign=ok',
+        }]}
+        xml = (
+            '<download-info><host>api.music.yandex.net</host>'
+            '<path>/U2FsdGVk</path><ts>123</ts><region>-1</region><s>sig</s>'
+            '</download-info>'
+        )
+        responses = [
+            (json.dumps(payload).encode(), 'application/json'),
+            (xml.encode(), 'application/xml'),
+            (self.mp3.read_bytes(), 'audio/mpeg'),
+        ]
+        track = {'artist': 'Исполнитель', 'title': 'Трек', 'album': 'Альбом', 'ms': 12000}
+        with mock.patch.object(reference_audio, '_fetch', side_effect=responses) as fetch:
+            path = reference_audio.download(
+                {'url': 'https://music.yandex.ru/track/109739732'}, track, destination,
+                ffmpeg=service.FFMPEG, ffprobe=service.FFPROBE,
+            )
+        self.assertTrue(path.is_file())
+        self.assertIn('Яндекс Музыка 109739732', path.name)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertIn('track-id=109739732', fetch.call_args_list[2].args[0])
+        info = service.probe(path)
+        self.assertEqual(info['title'], 'Трек')
+        self.assertEqual(info['artist'], 'Исполнитель')
+        self.assertEqual(info['ms'], 12000)
+
     def displayed_variants(self, uri):
         return self.lib.catalog[uri]['variants']
 
     def test_audio_requires_selection_and_returns_mp3_for_clip_and_full(self):
         with mock.patch.object(service, 'remote_file', return_value=self.mp3) as remote:
-            clip = service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7', 'clip': True, 'start': 3000})
+            clip = service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': True, 'start': 3000})
             self.assertTrue(clip.startswith((b'ID3', b'\xff\xfb', b'\xff\xf3')))
             self.assertGreater(len(clip), 1000)
             with self.assertRaises(ValueError):
-                service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7', 'clip': False, 'start': 0})
-            self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@7'})
-            full = service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7', 'clip': False, 'start': 0})
+                service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': False, 'start': 0})
+            self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|'})
+            full = service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': False, 'start': 0})
         self.assertEqual(remote.call_count, 2)
         self.assertTrue(full.startswith((b'ID3', b'\xff\xfb', b'\xff\xf3')))
         self.assertGreater(len(full), 50000)
@@ -311,9 +612,9 @@ class LibraryTests(unittest.TestCase):
         gain = service.loudness_gain(loud)
         self.assertLess(gain, -2.0)
         self.assertGreaterEqual(gain, -12.0)
-        self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@7'})
+        self.lib.action('select', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|'})
         with mock.patch.object(service, 'remote_file', return_value=loud):
-            data = service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7', 'clip': False, 'start': 0})
+            data = service.audio(self.lib, {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': False, 'start': 0})
         output = self.root / 'normalized.mp3'
         output.write_bytes(data)
         out_lufs = service.measure_lufs(output)
@@ -349,11 +650,11 @@ class LibraryTests(unittest.TestCase):
             caught.exception.close()
             with call('status', {'version': self.lib.version}) as response:
                 self.assertEqual(json.loads(response.read()), {'same': True})
-            with call('select', {'uri': URI1, 'id': 'fcensor:111@7'}) as response:
+            with call('select', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|'}) as response:
                 snapshot = json.loads(response.read())
-            self.assertEqual(next(r for r in snapshot['rows'] if r['uri'] == URI1)['status'], 'done')
+            self.assertEqual(next(r for r in snapshot['rows'] if r['uri'] == URI1)['status'], 'unverified')
             with mock.patch.object(service, 'remote_file', return_value=self.mp3):
-                with call('audio', {'uri': URI1, 'id': 'fcensor:111@7', 'clip': True, 'start': 0}) as response:
+                with call('audio', {'uri': URI1, 'id': 'fcensor:111@7|FkCensorData_22|', 'clip': True, 'start': 0}) as response:
                     self.assertEqual(response.headers['Content-Type'], 'audio/mpeg')
                     self.assertGreater(len(response.read()), 1000)
         finally:

@@ -1,4 +1,7 @@
-"""Поиск карточек. Ссылки на медиапотоки не запрашиваются и не сохраняются."""
+"""Поиск карточек. Ссылки на медиапотоки здесь не запрашиваются и не сохраняются.
+
+Полный публичный файл по явно подтверждённой карточке загружает service.py.
+"""
 import itertools
 import json
 import re
@@ -6,7 +9,7 @@ import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from registry import norm, song, credits
+from registry import norm, song, credits, error_text
 
 SC = Path(__file__).resolve().parents[1] / 'SoundCloud'
 sys.path.insert(0,str(SC))
@@ -60,10 +63,10 @@ def brainz(q):
         artist=', '.join(x.get('name','') for x in t.get('artist-credit',[]))
         yield dict(source='MusicBrainz',title=t['title'],artist=artist,ms=t.get('length') or 0,url='https://musicbrainz.org/recording/'+t['id'])
 
-def search(track,log):
+def search(track,log,diagnostics=None):
     q=track['artist'].split(', ')[0]+' '+re.sub(r'\((feat|prod)\..*?\)','',track['title'],flags=re.I).strip()
     best={}
-    for provider in [soundcloud,apple,brainz]:
+    for name, provider in [('SoundCloud', soundcloud), ('Apple Music', apple), ('MusicBrainz', brainz)]:
         try:
             hits=[]
             for item in provider(q):
@@ -72,6 +75,11 @@ def search(track,log):
                     hits.append(match)
             for x in sorted(hits,key=lambda t:-t['score'])[:3]:
                 best[x['url']]=x
+            if diagnostics is not None:
+                diagnostics[name] = dict(count=len(hits), error='')
         except Exception as e:
-            log(f'Поиск {provider.__name__} временно недоступен. {type(e).__name__}')
+            error=error_text(e)
+            if diagnostics is not None:
+                diagnostics[name] = dict(error=error)
+            log(f'Поиск {name} временно недоступен. {error}')
     return sorted(best.values(),key=lambda x:-x['score'])[:8]

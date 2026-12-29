@@ -33,8 +33,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -WithSoundClou
 - поставит Python-зависимости из `requirements.txt` в
   `%LOCALAPPDATA%\SpotifyModRepair\SoundCloud\packages`;
 - скопирует скрипты и пустые шаблоны данных, не трогая существующие данные;
-- создаст ярлык автозагрузки `SoundCloud Downloads`;
-- запустит фоновый наблюдатель за подтверждениями.
+- уберёт прежний ярлык автозагрузки. Фоновый наблюдатель при установке не запускается.
 
 ## Подтверждение трека
 

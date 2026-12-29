@@ -8,7 +8,7 @@ using System.Threading;
 
 [assembly: AssemblyTitle("Spotify Mod Repair")]
 [assembly: AssemblyDescription("Восстановление модов Spicetify после обновлений Spotify")]
-[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyVersion("1.7.0.0")]
 
 internal static partial class SpotifyModRepair
 {
@@ -26,6 +26,7 @@ internal static partial class SpotifyModRepair
     static int attempts;
     static Process replacements;
     static DateTime nextReplacements;
+    static DateTime restartUntil;
 
     static string FindPython()
     {
@@ -211,8 +212,11 @@ internal static partial class SpotifyModRepair
             return;
         }
         Log("Блокировщик и настроенные модули подключены к интерфейсу.");
-        if (Running(Spotify) && !Running(Cli) && RunCli("-q restart"))
-            Log("Spotify перезапущен после восстановления.");
+        if (Running(Spotify) && !Running(Cli))
+        {
+            restartUntil = DateTime.UtcNow.AddSeconds(12);
+            if (RunCli("-q restart")) Log("Spotify перезапущен после восстановления.");
+        }
         nextTry = DateTime.UtcNow.AddSeconds(15);
     }
 
@@ -231,7 +235,7 @@ internal static partial class SpotifyModRepair
         })) { }
     }
 
-    static void FollowSpotify(bool justLaunched, bool watch = false)
+    static void FollowSpotify(bool justLaunched)
     {
         bool attached = false;
         while (true)
@@ -240,15 +244,10 @@ internal static partial class SpotifyModRepair
             {
                 if (process == null)
                 {
-                    if (watch)
-                    {
-                        attached = false;
-                        Thread.Sleep(2000);
-                        continue;
-                    }
                     if (!justLaunched && !attached) return;
                     // При обновлении окно может на короткое время сменить процесс.
-                    int wait = justLaunched || File.Exists(Archive) ? 50 : 8;
+                    int wait = justLaunched || File.Exists(Archive) ? 50 : 10;
+                    if (DateTime.UtcNow < restartUntil) wait = 100;
                     for (int i = 0; i < wait && !Running(Spotify); i++) Thread.Sleep(100);
                     if (!Running(Spotify)) break;
                     continue;
@@ -266,14 +265,7 @@ internal static partial class SpotifyModRepair
                     }
                 } while (!process.WaitForExit(5000));
             }
-            if (watch)
-            {
-                if (attached) Log("Spotify закрыт. Ожидание нового запуска.");
-                attached = false;
-                Thread.Sleep(1000);
-                continue;
-            }
-            break;
+            // После выхода проверим, не перезапустился ли клиент при обновлении.
         }
         if (attached) Log("Spotify закрыт. Проверка завершена.");
     }
@@ -282,15 +274,14 @@ internal static partial class SpotifyModRepair
     {
         if (args.Length == 1 && args[0] == "--status") return Applied() ? 0 : 1;
         bool launch = args.Length == 1 && args[0] == "--launch";
-        bool watch = args.Length == 1 && args[0] == "--watch";
-        if (args.Length != 0 && !launch && !watch) return 2;
+        if (args.Length != 0 && !launch) return 2;
         bool created;
         using (var single = new Mutex(true, @"Local\SpotifyModRepair_CurrentUser", out created))
         {
             try
             {
                 if (launch) Launch();
-                if (created) FollowSpotify(launch, watch);
+                if (created) FollowSpotify(launch);
                 return 0;
             }
             catch (Exception ex)

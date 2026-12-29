@@ -63,6 +63,21 @@ foreach ($path in @(
   Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
 }
 
+# После удаления помощника обычные ярлыки должны продолжить открывать Spotify.
+$shell = New-Object -ComObject WScript.Shell
+foreach ($folder in ([Environment]::GetFolderPath('Desktop')),([Environment]::GetFolderPath('Programs')),
+         (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')) {
+  $path = Join-Path $folder 'Spotify.lnk'
+  if (-not (Test-Path -LiteralPath $path)) { continue }
+  $link = $shell.CreateShortcut($path)
+  if ($link.TargetPath -eq (Join-Path $AppDir 'SpotifyModRepair.exe') -and $link.Arguments -eq '--launch') {
+    $link.TargetPath = Join-Path $env:APPDATA 'Spotify\Spotify.exe'
+    $link.Arguments = ''
+    $link.WorkingDirectory = Join-Path $env:APPDATA 'Spotify'
+    $link.Save()
+  }
+}
+
 function Set-Ini([string]$section, [string]$key, [string]$value) {
   $lines = if (Test-Path -LiteralPath $Ini) { [IO.File]::ReadAllLines($Ini) } else { @() }
   $output = New-Object 'System.Collections.Generic.List[string]'

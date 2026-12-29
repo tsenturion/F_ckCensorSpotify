@@ -1,5 +1,4 @@
 """Подготовка файлов модуля замен для установленного SpotifyModRepair и Spicetify."""
-import hashlib
 import json
 import os
 import secrets
@@ -14,10 +13,19 @@ INSTALLED = LOCAL / 'Replacements'
 APPDATA = Path(os.environ['APPDATA'])
 EXTENSIONS = APPDATA / 'spicetify' / 'Extensions'
 LIVE = APPDATA / 'Spotify' / 'Apps' / 'xpui' / 'extensions'
-RUNTIME = ['registry.py', 'service.py', 'metadata_search.py', 'registry.json', 'replacements.css', 'README.md']
+RUNTIME = ['registry.py', 'service.py', 'metadata_search.py', 'reference_audio.py',
+           'replacements.css', 'README.md']
 
-def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+def install_seed(source, target):
+    """Поставка нужна только до первой успешной синхронизации."""
+    if target.exists():
+        return
+    seed = json.loads(source.read_text(encoding='utf-8-sig'))
+    if not seed.get('rows'):
+        raise ValueError('Нет данных в начальном реестре')
+    with target.open('x', encoding='utf-8') as out:
+        json.dump(seed, out, ensure_ascii=False, separators=(',', ':'))
+
 
 def main():
     INSTALLED.mkdir(parents=True, exist_ok=True)
@@ -29,9 +37,10 @@ def main():
     if len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
         raise SystemExit('local.key: ожидается 32 шестнадцатеричных символа')
 
+    install_seed(REPLACEMENTS / 'registry.json', INSTALLED / 'registry.json')
     for name in RUNTIME:
         shutil.copy2(REPLACEMENTS / name, INSTALLED / name)
-        print('установлен', name, sha(INSTALLED / name))
+        print('установлен', name)
 
     css = (REPLACEMENTS / 'replacements.css').read_text(encoding='utf-8')
     client = (REPLACEMENTS / 'replacements.js').read_text(encoding='utf-8')
@@ -40,7 +49,7 @@ def main():
         raise SystemExit('В replacements.js остались подстановочные метки')
     for target in (INSTALLED / 'replacements.js', EXTENSIONS / 'replacements.js'):
         target.write_text(client, encoding='utf-8')
-        print('собран', target, sha(target))
+        print('собран', target)
 
     # Отчёт о медиатеке принимает локальный мост SpotifyModRepair на 49837,
     # у него отдельный ключ export.key. У модуля замен на 49838 — local.key.
@@ -56,23 +65,20 @@ def main():
         raise SystemExit('В unavailable-tracks.js осталась подстановочная метка')
     target = EXTENSIONS / 'unavailable-tracks.js'
     target.write_text(tracker, encoding='utf-8')
-    print('собран', target, sha(target))
+    print('собран', target)
     if LIVE.is_dir():
         for name, content in [('replacements.js', client), ('unavailable-tracks.js', tracker)]:
             (LIVE / name).write_text(content, encoding='utf-8')
-            print('обновлён живой интерфейс', LIVE / name, sha(LIVE / name))
+            print('обновлён живой интерфейс', LIVE / name)
 
     exe = SOURCE / 'SpotifyModRepair.exe'
     installed_exe = LOCAL / 'SpotifyModRepair.exe'
     try:
         shutil.copy2(exe, installed_exe)
-        print('установлен', installed_exe.name, sha(installed_exe))
+        print('установлен', installed_exe.name)
     except PermissionError:
-        if installed_exe.exists() and sha(installed_exe) == sha(exe):
-            print('Исполняемый файл уже актуален.')
-        else:
-            print('Исполняемый файл занят: сначала остановите старый SpotifyModRepair.')
-            return 1
+        print('Исполняемый файл занят. Остановите старый SpotifyModRepair.')
+        return 1
     return 0
 
 if __name__ == '__main__':

@@ -1,3 +1,7 @@
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.codex/
 # --- Секреты и состояние текущей установки ---
 local.key
 export.key

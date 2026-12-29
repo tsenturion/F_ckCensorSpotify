@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import quote, urlparse
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import registry
+import reference_audio
 from registry import ROOT,load,store,norm,identity,credits,song
 from metadata_search import search
 
@@ -227,13 +228,16 @@ class Library:
         self.marks=load(STATE,{})
         self.all=load(LIB,{})
         self.local={}
-        self.notices={}
-        self.candidates={}
-        self.catalog={}
         self.rows=[]
         self.refreshed=0
-        self.version=0
-        self.failed=False
+        self.version=int(time.time()*1000)
+        self.failed=self.idx.data.get('failed',False)
+        self.refreshing=False
+        self.completed=0
+        self.refresh_error=''
+        self.played=set()
+        self.approving=set()
+        self.errors={}
         self.active=''
         self.rebuild()
 
@@ -285,9 +289,17 @@ class Library:
                 continue
             m=self.marks.get(uid,{})
             record=self.idx.match(t)
-            rid=record['id']+'@'+record['v'] if record else ''
+            rid=registry.revision(record)
             marked=bool(m.get('reason'))
+            blocked=bool(m.get('blocked'))
             dismissed=m.get('ignore')==rid and bool(rid)
+            if blocked:
+                rows.append(dict(t,marked=marked,mark=m.get('mark'),reason='Только Spotify',status='blocked',
+                                 record=None,variants=[],chosen='',updated=m.get('at',0),stale=False,
+                                 checked=m.get('checked',0),blocked=True))
+                self.catalog[uid]=rows[-1]
+                self.candidates[uid]=[]
+                continue
             if record and not dismissed:
                 self.notices[uid]=record
             if not marked and t['playable'] and (not record or dismissed):
@@ -301,24 +313,36 @@ class Library:
             pairs=list(local.get(song(t['title']),[]))
             if record and record['id'] in keys and keys[record['id']] not in pairs:
                 pairs.insert(0,keys[record['id']])
+            # Явная привязка переживает изменение названия, тегов и внешнего указателя.
+            preferred=m.get('chosen','') if marked or not t['playable'] else ''
+            linked=m.get('bound','')
+            if linked or preferred.startswith('local:'):
+                for path,entry in self.local.items():
+                    rel=path.relative_to(MUSIC).as_posix()
+                    if (rel==linked or preferred.rpartition('#')[0]=='local:'+rel) and (path,entry) not in pairs:
+                        pairs.insert(0,(path,entry))
             for p,f in pairs:
-                by_id=record and p.stem==record['id']
-                if not by_id and not (credits(f['artist']) & credits(t['artist'])):
-                    continue
-                if not by_id and identity(t)!=identity(f) and abs(f['ms']-t['ms'])>5500:
-                    continue
                 relative=p.relative_to(MUSIC).as_posix()
+                manual=relative==linked or preferred.rpartition('#')[0]=='local:'+relative
+                by_id=record and p.stem==record['id']
+                if not manual and not by_id and not (credits(f['artist']) & credits(t['artist'])):
+                    continue
+                review=bool(f['ms'] and t['ms'] and abs(f['ms']-t['ms'])>4500)
+                if not manual and not by_id and identity(t)!=identity(f) and review:
+                    continue
                 # Решение привязано к конкретной версии файла. Перезапись требует повторной проверки.
                 key='local:'+relative+'#'+str(f['sig'][0])
                 variants.append(dict(source='Локальный файл',kind='local',title=f['title'],artist=f['artist'],
-                    ms=f['ms'],id=f['id'],key=key,note=p.name,repo=bool(by_id)))
+                    ms=f['ms'],id=f['id'],key=key,note=relative,repo=bool(by_id),review=review))
             if record and record.get('bucket'):
                 details=self.idx.data.get('rows',{}).get(record['id'],{})
-                fid='fcensor:'+str(record['id'])+'@'+str(record['v'])
+                fid='fcensor:'+rid
                 variants.append(dict(source='F_ckCensor',kind='fcensor',
                     title=details.get('title') or t['title'],artist=details.get('artist') or t['artist'],
                     ms=int(record.get('ms') or details.get('ms') or t['ms'] or 0),id=fid,key=fid,
-                    note='Оригинал из хранилища F_ckCensor',repo=True,bucket=record['bucket'],
+                    review=bool(record.get('review') or record.get('change')),
+                    note='Запись из каталога F_ckCensor',repo=True,bucket=record['bucket'],
+                    changed=record.get('change',''),
                     track_id=str(record['id']),version=str(record['v'])))
             for other in index.get(identity(t),[]):
                 if uid!=other['uri']:
@@ -335,25 +359,32 @@ class Library:
                     continue
                 used.add(url)
                 variants.append(dict(item,id=url,key=url,kind='reference'))
-            # Основной источник замен — хранилище F_ckCensor. Локальный файл
-            # остаётся доступной альтернативой в списке версий.
+            for variant in variants:
+                if variant.get('kind')=='reference':
+                    variant['full']=bool(reference_audio.full_kind(variant.get('id')))
             variants.sort(key=lambda v: 0 if v['kind']=='fcensor' else 1 if v['kind']=='local' else 2)
             variants=[v for v in variants if v['key'] not in m.get('rejected',[])]
-            chosen=next((v for v in variants if v['key']==m.get('chosen')),None)
+            chosen=next((v for v in variants if v['key']==preferred),None)
+            stale=bool(preferred and not chosen)
+            if not chosen and not marked and not t['playable'] and not stale:
+                chosen=next((v for v in variants if v['kind'] in ('fcensor','local') and not v.get('review')),None)
+            error=''
+            approved_ref=''
             if chosen:
                 variants.remove(chosen)
                 variants.insert(0,chosen)
-            stale=bool(m.get('revision') and rid and m['revision']!=rid)
-            if stale:
-                chosen=None
-            if not chosen and not marked and not t['playable']:
-                chosen=next((v for v in variants if v['kind']=='fcensor'),None) or next((v for v in variants if v['kind']=='local'),None)
-                if chosen:
-                    variants.remove(chosen)
-                    variants.insert(0,chosen)
-            file_ready=not marked and not t['playable'] and any(v['kind'] in ('local','fcensor') for v in variants)
-            if chosen or file_ready:
-                status='done'
+                error=self.errors.get((uid,chosen['key']),'')
+                verified=chosen['kind']=='local' or chosen['key'] in self.played
+                approved=bool(m.get('approved') and chosen['kind']=='local'
+                              and chosen['key']==m.get('chosen'))
+                if approved:
+                    approved_ref=m['approved']
+                if error:
+                    status='unverified'
+                elif approved and chosen['key'] not in self.played:
+                    status='approved'
+                else:
+                    status='done' if verified else 'unverified'
             elif not marked and t['playable']:
                 status='warn'
             elif variants:
@@ -362,17 +393,25 @@ class Library:
                 status='pending'
             row=dict(t,marked=marked,mark=m.get('mark'),reason=m.get('reason') or ('Возможна цензура' if t['playable'] else 'Недоступен'),
                      status=status,record=record,variants=variants,chosen=chosen['id'] if chosen else '',
-                     updated=m.get('at',0),stale=stale,bookmark=m.get('bookmark',''),checked=m.get('checked',0))
+                     updated=m.get('at',0),stale=stale,bookmark=m.get('bookmark',''),checked=m.get('checked',0),
+                     providers=m.get('providers',{}),retry=bool(m.get('retry')),error=error,rejected=bool(m.get('rejected')),
+                     approved=approved_ref)
             rows.append(row)
             self.candidates[uid]=variants
             self.catalog[uid]=row
-        order={'compare':0,'pending':1,'warn':2,'done':3}
+        order={'compare':0,'approved':1,'unverified':2,'pending':3,'warn':4,'done':5,'blocked':6}
         self.rows=sorted(rows,key=lambda x:(not x['marked'],order[x['status']],-x['updated'],x['artist'].casefold()))
         self.version+=1
+
+    def watched_records(self):
+        return {r['record']['id'] for r in self.rows if r.get('record') and
+                (r.get('marked') or not r['playable']) and not r['chosen'].startswith('file:')}
 
     def snapshot(self):
         data=self.idx.data
         return dict(version=self.version,rows=self.rows,checked=data.get('checked',0),failed=self.failed,
+            sources=data.get('sources',{}),refreshing=self.refreshing,
+            completed=self.completed,refreshError=self.refresh_error,
             active=self.active,count=len(data.get('rows',{})),size=len(self.all),local=len(self.local),
             stores=len({x['bucket'] for x in data.get('rows',{}).values() if x['bucket']}))
 
@@ -382,39 +421,81 @@ class Library:
             raise ValueError()
         row=self.catalog.get(uid,{})
         item=self.all.get(uid) or (track(b['track']) if 'track' in b else self.marks.get(uid,{}).get('track'))
-        if not item or item['uri']!=uid:
+        if not item or item['uri']!=uid or label(item) in MUTES:
             raise ValueError()
         rec=self.idx.match(item)
-        rev=rec['id']+'@'+rec['v'] if rec else ''
+        rev=registry.revision(rec)
         m=dict(self.marks.get(uid,{}))
         m.update(track=item,at=int(time.time()*1000))
         if op=='mark':
-            m.update(reason='Другая запись' if b.get('wrong') else 'Цензура', mark=None if b.get('ms') is None else
-                     max(0,min(int(b['ms']),item.get('ms') or 86400000)),checked=0,revision=rev)
-            m.pop('chosen',None)
+            if m.get('reason') and not b.get('changeReason') and not m.get('blocked'):
+                return
+            pos=None if b.get('ms') is None else max(0,min(int(b['ms']),item.get('ms') or 86400000))
+            if m.get('mark') is not None:
+                pos=m['mark']
+            m.update(reason='Другая запись' if b.get('wrong') else 'Цензура', mark=pos,checked=0)
             m.pop('ignore',None)
+            m.pop('blocked',None)
+        elif op=='block':
+            m['blocked']=True
+        elif op=='allow':
+            m.pop('blocked',None)
+            if not any(k in m for k in ('reason','chosen','ignore','results')):
+                m={}
+        elif op=='bind':
+            path=next((p for p,f in self.local.items() if f['id']==b.get('id')),None)
+            if not path or not safe_file(path):
+                raise ValueError('Файл недоступен')
+            info=path.stat()
+            if (info.st_mtime_ns,info.st_size)!=self.local[path]['sig']:
+                LOCAL.set()
+                raise ValueError('Файл изменился')
+            rel=path.relative_to(MUSIC).as_posix()
+            key='local:'+rel+'#'+str(info.st_mtime_ns)
+            m.update(bound=rel,chosen=key,rejected=[x for x in m.get('rejected',[]) if x!=key])
+            m.pop('approved',None)
+            m.setdefault('reason','Другая запись')
+            for k in ('revision','ignore','blocked'):
+                m.pop(k,None)
         elif op=='clear':
             m={}
         elif op=='dismiss':
             m={'ignore':rev,'track':item}
         elif op=='retry':
-            m.update(checked=0,reason=m.get('reason') or ('Цензура' if item['playable'] else 'Недоступен'))
+            if self.active==uid or m.get('retry'):
+                raise ValueError('Поиск уже запущен')
+            m.update(checked=0,retry=True)
+            if item['playable']:
+                m.setdefault('reason','Цензура')
         elif op=='reset':
-            m.pop('chosen',None)
-            m.update(rejected=[],bookmark='',reason=m.get('reason') or row.get('reason') or 'Цензура',checked=0)
+            for k in ('chosen','bound','revision'):
+                m.pop(k,None)
+            m.pop('approved',None)
+            m.update(reason=m.get('reason') or row.get('reason') or 'Цензура',checked=0)
+        elif op=='restore':
+            m.update(rejected=[])
         elif op in ('select','reject','remember'):
-            v=next(x for x in self.candidates[uid] if x['id']==b.get('id'))
+            v=next((x for x in self.candidates.get(uid,[]) if x['id']==b.get('id')),None)
+            if not v:
+                raise ValueError('Вариант изменился')
             if op=='reject':
                 m['rejected']=list(set(m.get('rejected',[])+[v['key']]))
                 m['checked']=0
                 if v['key']==m.get('chosen'):
                     m.pop('chosen',None)
-                if v['key']==m.get('bookmark'):
-                    m.pop('bookmark',None)
+                if v['id']==m.get('approved'):
+                    m.pop('approved',None)
+                    m.pop('chosen',None)
+                    m.pop('bound',None)
             elif op=='select':
                 if v['kind'] not in ('local','fcensor'):
                     raise ValueError()
-                m.update(chosen=v['key'],revision=rev)
+                m.update(chosen=v['key'])
+                m.pop('revision',None)
+                m.pop('bound',None)
+                m.pop('approved',None)
+                if v['kind']=='local':
+                    m['bound']=v['note']
             else:
                 if v['kind']!='reference':
                     raise ValueError()
@@ -433,9 +514,13 @@ class Library:
     def pending(self):
         now=time.time()
         for row in self.rows:
-            if not row['marked'] and row['playable']:
+            if row.get('retry') and not row.get('blocked'):
+                uid=row['uri']
+                return uid,self.all.get(uid) or self.marks[uid]['track']
+        for row in self.rows:
+            if row.get('blocked') or (not row['marked'] and row['playable']):
                 continue
-            if row['status']=='done':
+            if row['status'] in ('done','unverified','approved'):
                 continue
             uid=row['uri']
             if now-row['checked'] < (86400 if row['variants'] else 21600):
@@ -456,24 +541,39 @@ def legacy():
     return output
 
 
+def refresh_index(lib):
+    with LOCK:
+        SYNC.clear()
+        lib.refreshing=True
+        lib.version+=1
+        old=lib.idx.data
+        watched=lib.watched_records()
+    try:
+        fresh=registry.refresh(old,log,watched)
+        with LOCK:
+            lib.idx=registry.Registry(fresh)
+            lib.failed=fresh['failed']
+            lib.refresh_error=''
+            lib.rebuild()
+        WAKE.set()
+    except Exception as e:
+        error=registry.error_text(e)
+        log('Сохранена предыдущая версия базы. Ошибка обновления '+error)
+        with LOCK:
+            lib.failed=True
+            lib.refresh_error=error
+    finally:
+        with LOCK:
+            lib.refreshing=False
+            lib.completed+=1
+            lib.version+=1
+
+
 def watch_index(lib):
     while True:
-        SYNC.clear()
-        try:
-            fresh=registry.refresh(lib.idx.data,log)
-            with LOCK:
-                lib.idx=registry.Registry(fresh)
-                lib.failed=False
-                lib.rebuild()
-            WAKE.set()
-            delay=registry.INTERVAL
-        except Exception as e:
-            log('Сохранена предыдущая версия базы. Ошибка обновления '+type(e).__name__)
-            with LOCK:
-                lib.failed=True
-                lib.version+=1
-            delay=180
-        SYNC.wait(delay)
+        refresh_index(lib)
+        SYNC.wait(180 if lib.failed else registry.INTERVAL)
+
 
 def watch_local(lib):
     first=True
@@ -509,14 +609,19 @@ def watch_search(lib):
                 lib.active=uid
                 lib.version+=1
             try:
-                results=search(t,log)
+                diagnostics={}
+                results=search(t,log,diagnostics)
                 with LOCK:
                     row=lib.catalog.get(uid)
-                    if row and (row['marked'] or not row['playable']):
+                    if row and not row.get('blocked') and (row['marked'] or not row['playable']):
                         m=lib.marks.setdefault(uid,{})
                         m['checked']=int(time.time())
-                        if results or not m.get('results'):
-                            m['results']=results
+                        m.pop('retry',None)
+                        m['providers']=diagnostics
+                        seen={r['url'] for r in results}
+                        saved=[r for r in m.get('results',[]) if r.get('url') not in seen and
+                               (diagnostics.get(r['source'],{}).get('error') or r['url']==m.get('bookmark'))]
+                        m['results']=results+saved
                         lib.save()
                         log(f'Поиск карточек завершён. Найдено {len(results)}.')
                     lib.active=''
@@ -525,7 +630,11 @@ def watch_search(lib):
                 log('Ошибка обработки карточек '+type(e).__name__)
                 with LOCK:
                     lib.active=''
-                    lib.version+=1
+                    m=lib.marks.get(uid,{})
+                    if m.pop('retry',None):
+                        m.update(checked=int(time.time()),providers={'Поиск':dict(error=registry.error_text(e))})
+                        lib.save()
+                    lib.rebuild()
                 break
             time.sleep(2)
 
@@ -537,16 +646,25 @@ def audio(lib,body):
             raise ValueError()
         if not body.get('clip'):
             row=lib.catalog.get(uri,{})
-            if row.get('status')!='done' or row.get('chosen')!=variant.get('id'):
+            if row.get('chosen')!=variant.get('id'):
                 raise ValueError()
         target=None
         if variant['kind']=='local':
             target=next((p for p,f in lib.local.items() if f['id']==variant['id']),None)
             if not target or not safe_file(target):
-                raise ValueError()
+                raise ValueError('Файл недоступен')
+            info=target.stat()
+            if (info.st_mtime_ns,info.st_size)!=lib.local[target]['sig']:
+                LOCAL.set()
+                raise ValueError('Файл изменился')
     pos=max(0,min(86400,int(body.get('start',0))/1000))
     if target is None:
         target=remote_file(variant)
+        if variant.get('changed'):
+            # При неизменном номере нельзя выдавать старую локальную копию за новую.
+            stamp=datetime.fromisoformat(variant['changed'].replace('Z','+00:00'))
+            if target.stat().st_mtime < stamp.timestamp():
+                raise ValueError('Локальная копия устарела. Выбери другой вариант или свой файл.')
     gain=loudness_gain(target)
     cmd=[FFMPEG,'-nostdin','-v','error','-protocol_whitelist','file,pipe','-ss',str(pos),'-i',str(target),'-vn',
          '-af',f'volume={gain:.2f}dB,alimiter=limit=0.95:level=disabled']
@@ -557,17 +675,142 @@ def audio(lib,body):
     with MEDIA:
         return subprocess.check_output(cmd,stderr=subprocess.DEVNULL,timeout=45,creationflags=subprocess.CREATE_NO_WINDOW)
 
+def approve_reference(lib,body):
+    """Скачивает полный файл по карточке-ссылке и только потом меняет решение."""
+    uid=body.get('uri','')
+    ref_id=body.get('id')
+    if not URI.fullmatch(uid) or not isinstance(ref_id,str) or not ref_id:
+        raise ValueError()
+    with LOCK:
+        row=lib.catalog.get(uid)
+        variant=next((x for x in lib.candidates.get(uid,[]) if x.get('id')==ref_id
+                      and x.get('kind')=='reference'),None)
+        item=lib.all.get(uid) or (track(body['track']) if 'track' in body else
+                                  lib.marks.get(uid,{}).get('track'))
+        if not row or row.get('blocked') or not variant or not item or item['uri']!=uid or label(item) in MUTES:
+            raise ValueError('Запись или вариант больше недоступны')
+        if uid in lib.approving:
+            raise reference_audio.ReferenceError('Полный файл уже скачивается. Подожди завершения.')
+        existing=None
+        downloads=lib.marks.get(uid,{}).get('downloads',{})
+        if isinstance(downloads,dict) and isinstance(downloads.get(ref_id),str):
+            candidate=(MUSIC/downloads[ref_id]).resolve()
+            try:
+                entry=lib.local.get(candidate)
+                expected=int(item.get('ms') or 0)
+                if (candidate.is_relative_to(MUSIC.resolve()) and safe_file(candidate) and entry
+                        and (not expected or abs(entry['ms']-expected)<=max(4500,int(expected*.02)))):
+                    existing=candidate
+            except OSError:
+                pass
+    if existing is None:
+        with LOCK:
+            if uid in lib.approving:
+                raise reference_audio.ReferenceError('Полный файл уже скачивается. Подожди завершения.')
+            lib.approving.add(uid)
+        try:
+            path=reference_audio.download(variant,item,MUSIC/'Замены',ffmpeg=FFMPEG,ffprobe=FFPROBE,
+                                          soundcloud_dir=SC,notify=log)
+        except reference_audio.ReferenceError as exc:
+            with LOCK:
+                lib.approving.discard(uid)
+            log('Полный файл не скачан. '+str(exc))
+            raise
+        except Exception as exc:
+            with LOCK:
+                lib.approving.discard(uid)
+            log('Полный файл не скачан. '+type(exc).__name__)
+            raise reference_audio.ReferenceError('Не удалось скачать полный файл. Статус не изменён.') from exc
+    else:
+        path=existing
+    with LOCK:
+        lib.approving.discard(uid)
+        row=lib.catalog.get(uid)
+        current=next((x for x in lib.candidates.get(uid,[]) if x.get('id')==ref_id
+                      and x.get('kind')=='reference'),None)
+        mark=lib.marks.get(uid,{})
+        if (not row or row.get('blocked') or not current or ref_id in mark.get('rejected',[])
+                or label(item) in MUTES):
+            log('Состояние трека изменилось во время загрузки полного файла.')
+            raise reference_audio.ReferenceError(
+                'Состояние трека изменилось во время загрузки. Файл сохранён в папке «Замены»; '
+                'выбери его через «Свой файл». Статус не изменён.')
+        try:
+            path=Path(path).resolve()
+            if not safe_file(path) or not path.is_relative_to(MUSIC.resolve()):
+                raise reference_audio.ReferenceError('Полный файл сохранён вне папки music. Статус не изменён.')
+            info=path.stat()
+            sig=(info.st_mtime_ns,info.st_size)
+            entry=lib.local.get(path)
+            if not entry or entry.get('sig')!=sig:
+                entry=dict(probe(path),sig=sig,id='file:'+secrets.token_hex(12))
+                lib.local[path]=entry
+            expected=int(item.get('ms') or 0)
+            if expected and abs(entry['ms']-expected)>max(4500,int(expected*.02)):
+                raise reference_audio.ReferenceError(
+                    'Длительность полного файла не совпала с треком. Статус не изменён.')
+            rel=path.relative_to(MUSIC).as_posix()
+            key='local:'+rel+'#'+str(info.st_mtime_ns)
+            m=dict(mark)
+            m.update(track=item,at=int(time.time()*1000))
+            m.pop('revision',None)
+            m.pop('ignore',None)
+            downloads=dict(m.get('downloads') or {}) if isinstance(m.get('downloads'),dict) else {}
+            downloads[ref_id]=rel
+            m.update(downloads=downloads,approved=ref_id,chosen=key,bound=rel)
+            if not m.get('bookmark'):
+                m['bookmark']=ref_id
+            m['rejected']=[x for x in m.get('rejected',[]) if x!=ref_id]
+            m.setdefault('reason',row.get('reason') or ('Цензура' if item['playable'] else 'Недоступен'))
+            lib.marks[uid]=m
+            lib.played.discard(key)
+            lib.save()
+            lib.rebuild()
+            WAKE.set()
+            return lib.snapshot()
+        except reference_audio.ReferenceError:
+            raise
+        except Exception as exc:
+            log('Не удалось зарегистрировать полный файл. '+type(exc).__name__)
+            raise reference_audio.ReferenceError('Не удалось сохранить полный файл. Статус не изменён.') from exc
+
 def command(lib,path,body):
+    if path=='approve':
+        return approve_reference(lib,body)
     with LOCK:
         if path=='library':
             lib.publish(body['tracks'])
             WAKE.set()
+        elif path=='files':
+            return {'files':[dict(id=f['id'],title=f['title'],artist=f['artist'],ms=f['ms'],
+                                  name=p.relative_to(MUSIC).as_posix()) for p,f in lib.local.items()]}
+        elif path=='playback':
+            uid=body.get('uri')
+            row=lib.catalog.get(uid,{})
+            choice=next((v for v in row.get('variants',[]) if v['id']==row.get('chosen')
+                         and v['key']==body.get('key')),None)
+            if not choice:
+                return {'same':True}
+            key=choice['key']
+            error=clean(body.get('error'),120)
+            if error:
+                lib.errors[uid,key]=error
+                log('Ошибка воспроизведения '+choice['kind']+'. '+error)
+            else:
+                lib.played.add(key)
+                lib.errors.pop((uid,key),None)
+            lib.rebuild()
         elif path=='refresh':
-            if time.monotonic()-lib.refreshed>30:
-                SYNC.set()
-                LOCAL.set()
-                WAKE.set()
-                lib.refreshed=time.monotonic()
+            now=time.monotonic()
+            if lib.refreshing or SYNC.is_set():
+                return {'busy':True}
+            if lib.refreshed and now-lib.refreshed<30:
+                return {'wait':max(1,int(31-(now-lib.refreshed)))}
+            lib.refreshed=now
+            SYNC.set()
+            LOCAL.set()
+            WAKE.set()
+            return {'accepted':True,'completed':lib.completed}
         elif path=='status':
             if body.get('version')==lib.version:
                 return {'same':True}
@@ -578,7 +821,10 @@ def command(lib,path,body):
         elif path=='lookup':
             t=track(body['track'])
             record=lib.idx.match(t)
-            return {'record':record if not record or lib.marks.get(t['uri'],{}).get('ignore')!=record['id']+'@'+record['v'] else None}
+            mark=lib.marks.get(t['uri'],{})
+            if mark.get('blocked') or mark.get('ignore')==registry.revision(record):
+                record=None
+            return {'record':record}
         else:
             lib.action(path,body)
         return lib.snapshot()
@@ -625,8 +871,23 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionResetError):
             pass
         except Exception as e:
-            log('Запрос отклонён. '+type(e).__name__)
-            self.respond(400)
+            cause=e.__cause__ or e
+            if isinstance(e,reference_audio.ReferenceError):
+                reason=str(e)
+            elif isinstance(cause,subprocess.CalledProcessError):
+                reason='Ошибка обработки звука FFmpeg'
+            elif isinstance(cause,FileNotFoundError):
+                reason='Файл или инструмент обработки недоступен'
+            elif isinstance(cause,ValueError) and str(cause) in {
+                    'Вариант изменился','Файл изменился','Файл недоступен','Поиск уже запущен',
+                    'Локальная копия устарела. Выбери другой вариант или свой файл.'}:
+                reason=str(cause)
+            elif isinstance(cause,ValueError):
+                reason='Запись или действие больше недоступны'
+            else:
+                reason=registry.error_text(cause)
+            log('Запрос отклонён. '+reason)
+            self.respond(400,json.dumps({'error':reason},ensure_ascii=False).encode())
 
 def main(pid):
     global TOKEN
