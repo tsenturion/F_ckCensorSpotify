@@ -14,7 +14,7 @@ APPDATA = Path(os.environ['APPDATA'])
 EXTENSIONS = APPDATA / 'spicetify' / 'Extensions'
 APP = APPDATA / 'spicetify' / 'CustomApps' / 'replacements'
 LIVE = APPDATA / 'Spotify' / 'Apps' / 'xpui' / 'extensions'
-RUNTIME = ['registry.py', 'service.py', 'metadata_search.py', 'reference_audio.py',
+RUNTIME = ['registry.py', 'service.py', 'local_s3.py', 'fill_local_s3.py', 'metadata_search.py', 'reference_audio.py',
            'replacements.css', 'README.md']
 
 def install_seed(source, target):

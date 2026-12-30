@@ -37,6 +37,7 @@ src/repair/*.exe.bak
 src/repair/*.bak
 src/repair/Tools/
 Tools/
+Storage/
 packages/
 Python/
 

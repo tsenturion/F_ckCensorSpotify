@@ -25,7 +25,7 @@ $Ini = Join-Path $env:APPDATA 'spicetify\config-xpui.ini'
 $SpExtensions = Join-Path $env:APPDATA 'spicetify\Extensions'
 $LiveExtensions = Join-Path $env:APPDATA 'Spotify\Apps\xpui\extensions'
 $OurExtensions = @('adblock.js', 'replacements.js', 'spotify-ad-guard.js', 'unavailable-tracks.js')
-$ProjectVersion = '1.6.2'
+$ProjectVersion = '1.7.0'
 $BootstrapDir = $null
 
 function Say([string]$text) { Write-Host "== $text" -ForegroundColor Cyan }
@@ -155,6 +155,8 @@ try {
       'src\repair\replacements\app\index.js',
       'src\repair\replacements\app\manifest.json',
       'src\repair\replacements\service.py',
+      'src\repair\replacements\local_s3.py',
+      'src\repair\replacements\fill_local_s3.py',
       'src\repair\replacements\reference_audio.py',
       'src\repair\replacements\replacements.js',
       'src\repair\unavailable-tracks.js',
@@ -381,6 +383,23 @@ try {
   } else {
     Get-Process SpotifyModRepair -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Seconds 1
+  }
+
+  # Локальный S3 работает вместе с модулем замен. Содержимое бакета не меняем.
+  $s3Exe = Join-Path $AppDir 'Tools\rclone.exe'
+  if (!(Test-Path -LiteralPath $s3Exe)) {
+    $package = Join-Path $env:TEMP ('spotify-s3-'+[guid]::NewGuid().ToString()+'.zip')
+    try {
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      New-Item -ItemType Directory -Force -Path (Split-Path $s3Exe) | Out-Null
+      Download-File 'https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip' $package
+      $archive = [IO.Compression.ZipFile]::OpenRead($package)
+      try {
+        $item = $archive.GetEntry('rclone-v1.76.1-windows-amd64/rclone.exe')
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($item,$s3Exe,$false)
+      } finally { $archive.Dispose() }
+    } catch { Write-Warning "Локальный S3 не установлен. Импорт через папку доступен. $_" }
+    finally { if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package } }
   }
 
   # --- файлы приложения и расширения ---

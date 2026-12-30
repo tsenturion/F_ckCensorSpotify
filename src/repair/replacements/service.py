@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import quote, urlparse
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import registry
+import local_s3
+import fill_local_s3
 import reference_audio
 from registry import ROOT,load,store,norm,identity,credits,song
 from metadata_search import search
@@ -29,7 +31,6 @@ MUSIC=Path.home()/'Desktop'/'music'
 STATE=ROOT/'marks.json'
 LIB=ROOT/'library.json'
 HIDDEN_MIX=ROOT/'recommendations-hidden.json'
-SAVED_MIX=ROOT/'recommendations-saved.json'
 CATALOG_ADDED=ROOT/'catalog-added.json'
 LOGS=ROOT/'Logs'
 ORIGIN='https://xpui.app.spotify.com'
@@ -288,6 +289,14 @@ def recommendations(lib):
                 sample.append({name:t.get(name,'') for name in ('artist','title','img')})
     records=lib.idx.data.get('rows',{})
     results=[]
+    links={}
+    for sid,match in lib.idx.data.get('exact',{}).items():
+        if re.fullmatch('[a-zA-Z0-9]{22}',sid) and 'не совпадает' not in match.get('status','').casefold():
+            links.setdefault(str(match.get('yandex_id')),[]).append('spotify:track:'+sid)
+    for item in lib.all.values():
+        mapped=lib.idx.match(item)
+        if mapped and item.get('uri') and item['uri'] not in links.get(mapped['id'],()):
+            links.setdefault(mapped['id'],[]).append(item['uri'])
     # Идентификатор записи F_ckCensor уникален даже у одноимённых изданий.
     for rid,t in records.items():
         key=identity(t)
@@ -298,6 +307,10 @@ def recommendations(lib):
         row=dict(id=rid,artist=t['artist'],title=t['title'],ms=t.get('ms',0),
                  lead=lead,n=counts[lead],common=common,added=dates.get(rid,0),
                  observed=rid in observed)
+        choices=links.get(rid,[])
+        if len(choices)==1:
+            row['spotifyUri']=choices[0]
+            row['album']=lib.all.get(choices[0],{}).get('album','')
         results.append(((-counts[lead],-common,-total,lead,key[0],rid),row))
     results.sort(key=lambda x:x[0])
     source=lib.idx.data.get('catalogSource','github')
@@ -464,6 +477,9 @@ def saved_replacement(data,variant):
     rid,version=variant['track_id'],variant['version']
     if not re.fullmatch(r'[0-9]{1,18}',rid) or not re.fullmatch(r'[A-Za-z0-9._-]{1,32}',version):
         return None
+    imported=local_s3.track(rid)
+    if imported:
+        return imported
     folders=[]
     if variant.get('storage')=='s3':
         folders.append(('s3',version))
@@ -530,7 +546,9 @@ def mix_audio(lib,body):
         raise ValueError()
     target=None
     with LOCK:
-        target=mix_files(lib).get(rid)
+        if rid not in lib.idx.data.get('rows',{}):
+            raise ValueError('Неизвестная запись')
+        target=local_s3.track(rid) or mix_files(lib).get(rid)
         if target is not None and target in lib.local:
             checked_local(lib,target)
         if target is None:
@@ -565,7 +583,9 @@ def mix_covers(lib,body):
             k=str(item.get('id',''))
             cover=item.get('coverUri') or ''
             if k in ids and re.fullmatch(r'avatars\.yandex\.net/get-music-content/[\w./-]+/%%',cover):
-                result[k]=dict(cover='https://'+cover[:-2],ms=int(item.get('durationMs') or 0))
+                albums=item.get('albums') or [{}]
+                result[k]=dict(cover='https://'+cover[:-2],ms=int(item.get('durationMs') or 0),
+                               album=clean(albums[0].get('title')))
     except (OSError,ValueError,TypeError) as e:
         log('Рекомендации без обложек. '+type(e).__name__)
     return result
@@ -573,10 +593,13 @@ def mix_covers(lib,body):
 
 class Library:
     def __init__(self):
-        self.idx=registry.Registry(load(registry.INDEX,{}))
+        self.upstream=load(registry.INDEX,{})
+        self.imported={}
+        self.import_stamp=None
+        self.idx=registry.Registry(self.upstream)
+        self.check_import()
         self.marks=load(STATE,{})
         self.mix_hidden=set(load(HIDDEN_MIX,[]))
-        self.mix_saved=set(load(SAVED_MIX,[]))
         self.mix_sources=None
         self.mix_version=0
         self.all=load(LIB,{})
@@ -592,6 +615,24 @@ class Library:
         self.errors={}
         self.active=''
         self.rebuild()
+
+    def check_import(self):
+        stamp=local_s3.catalog_stamp()
+        if stamp==self.import_stamp:
+            return False
+        try:
+            rows=local_s3.catalog(stamp,self.idx.data.get('rows',{}))
+        except (ValueError,TypeError,OSError,KeyError,AttributeError) as e:
+            log('Локальный каталог не принят, сохранён предыдущий. '+type(e).__name__)
+            self.import_stamp=stamp
+            return False
+        self.import_stamp=stamp
+        if rows==self.imported:
+            return False
+        self.imported=rows
+        self.idx=registry.Registry(local_s3.merged(self.upstream,rows))
+        log('Локальный каталог S3 обновлён. Записей '+str(len(rows)))
+        return True
 
     def save(self):
         store(STATE,self.marks)
@@ -786,7 +827,8 @@ class Library:
     def snapshot(self):
         data=self.idx.data
         return dict(version=self.version,mixVersion=self.mix_version,rows=self.rows,checked=data.get('checked',0),failed=self.failed,
-            catalogSource=data.get('catalogSource','github'),
+            catalogSource=data.get('catalogSource','github'),localCount=data.get('localCount',0),
+            localS3=local_s3.enabled(),
             sources=data.get('sources',{}),refreshing=self.refreshing,
             completed=self.completed,refreshError=self.refresh_error,
             active=self.active,count=len(data.get('rows',{})),size=len(self.all),local=len(self.local),
@@ -929,12 +971,13 @@ def refresh_index(lib):
         SYNC.clear()
         lib.refreshing=True
         lib.version+=1
-        old=lib.idx.data
+        old=lib.upstream
         watched=lib.watched_records()
     try:
         fresh=registry.refresh(old,log,watched)
         with LOCK:
-            lib.idx=registry.Registry(fresh)
+            lib.upstream=fresh
+            lib.idx=registry.Registry(local_s3.merged(fresh,lib.imported))
             lib.failed=fresh['failed']
             lib.refresh_error=''
             lib.rebuild()
@@ -968,9 +1011,10 @@ def watch_local(lib):
             found=files(lib.local)
             refs=legacy()
             with LOCK:
+                imported=lib.check_import()
                 saved_changed=any(v.get('stored')!=(saved_replacement(lib.idx.data,v) is not None)
                     for row in lib.rows for v in row['variants'] if v.get('kind')=='fcensor')
-            if first or found!=lib.local or refs!=lib.legacy or saved_changed:
+            if first or imported or found!=lib.local or refs!=lib.legacy or saved_changed:
                 with LOCK:
                     lib.local=found
                     lib.legacy=refs
@@ -1042,8 +1086,9 @@ def audio(lib,body):
             checked_local(lib,target)
     pos=max(0,min(86400,int(body.get('start',0))/1000))
     if target is None:
-        target=remote_file(variant)
-        if variant.get('changed'):
+        imported=local_s3.track(variant['track_id'])
+        target=imported or remote_file(variant)
+        if not imported and variant.get('changed'):
             # При неизменном номере нельзя выдавать старую локальную копию за новую.
             stamp=datetime.fromisoformat(variant['changed'].replace('Z','+00:00'))
             if target.stat().st_mtime < stamp.timestamp():
@@ -1171,24 +1216,21 @@ def command(lib,path,body):
         if path=='recommendations':
             if lib.mix is None:
                 lib.mix=recommendations(lib)
-            return dict(lib.mix,hidden=sorted(lib.mix_hidden),saved=sorted(lib.mix_saved),
+            return dict(lib.mix,hidden=sorted(lib.mix_hidden),
                         available=sorted(mix_available(lib)),version=lib.mix_version)
-        if path in ('mixHide','mixSave'):
+        if path=='mixHide':
             key=body['id']
-            save=path=='mixSave'
-            field='saved' if save else 'hidden'
-            on=body.get('save' if save else 'hide')
+            on=body.get('hide')
             if key not in lib.idx.data.get('rows',{}) or type(on) is not bool:
                 raise ValueError('Нет такой рекомендации')
-            updated=(lib.mix_saved if save else lib.mix_hidden).copy()
+            updated=lib.mix_hidden.copy()
             (updated.add if on else updated.discard)(key)
-            store(SAVED_MIX if save else HIDDEN_MIX,sorted(updated))
-            if save:
-                lib.mix_saved=updated
-            else:
-                lib.mix_hidden=updated
-            log(f'Рекомендации. Избранных {len(lib.mix_saved)}, скрытых {len(lib.mix_hidden)}.')
-            return {field:sorted(updated)}
+            store(HIDDEN_MIX,sorted(updated))
+            lib.mix_hidden=updated
+            if on and local_s3.remove_track(key):
+                log('Локальный S3. Скрытый трек '+key+' удалён.')
+            log(f'Рекомендации. Скрытых {len(updated)}.')
+            return {'hidden':sorted(updated)}
         if path=='library':
             lib.publish(body['tracks'])
             WAKE.set()
@@ -1327,8 +1369,28 @@ def main(pid):
         catalog_snapshot(lib)
         for fn in (watch_index,watch_local,watch_search):
             threading.Thread(target=fn,args=(lib,),daemon=True).start()
-        while kernel.WaitForSingleObject(ctypes.c_void_p(parent),0)==258:
-            server.handle_request()
+        storage=filler=None
+        if local_s3.enabled():
+            storage=local_s3.Server(log)
+            # Локальная копия каталога пополняется сама, пока работает Spotify.
+            # Один поток не мешает воспроизведению и не блокирует HTTP-службу.
+            filler=fill_local_s3.start_background(
+                log, bucket=local_s3.BUCKET, hidden_path=HIDDEN_MIX,
+                state_path=ROOT/'s3-fill-state.json', source=registry.S3,
+                workers=1, retries=2, timeout=45, interval=60)
+            log('Локальный S3. Фоновое наполнение запущено.')
+        else:
+            log('Локальный S3 отключён файлом-выключателем. Работаю с внешними источниками.')
+        try:
+            while kernel.WaitForSingleObject(ctypes.c_void_p(parent),0)==258:
+                if storage:
+                    storage.poll()
+                server.handle_request()
+        finally:
+            if filler:
+                filler.stop_event.set()
+            if storage:
+                storage.close()
         log('SpotifyModRepair завершился, работа остановлена.')
 
 if __name__=='__main__':

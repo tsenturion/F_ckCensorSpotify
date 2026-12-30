@@ -1,4 +1,4 @@
-﻿# Удаление F_ckCensorSpotify. Python, FFmpeg и Spicetify остаются в системе.
+# Удаление F_ckCensorSpotify. Python, FFmpeg и Spicetify остаются в системе.
 param(
   [switch]$Force,
   [switch]$NoPause
@@ -21,8 +21,9 @@ if (-not $Force) {
   Write-Host ''
   Write-Host '  F_ckCensorSpotify — удаление' -ForegroundColor Cyan
   Write-Host ''
-  Write-Host '  Будут удалены: расширения из Spicetify, ярлыки, автозапуск и папка приложения.'
+  Write-Host '  Будут удалены: расширения из Spicetify, ярлыки, автозапуск и компоненты приложения.'
   Write-Host '  Отметки, кэш замен и настройки приложения также будут удалены.'
+  Write-Host '  Папка Storage с личной медиатекой сохранится.'
   Write-Host '  Музыка в папке music и сам Spotify не затрагиваются.'
   Write-Host ''
   $answer = Read-Host 'Удалить F_ckCensorSpotify? [y/N]'
@@ -44,6 +45,9 @@ if (Test-Path -LiteralPath $statePath) {
 
 Say 'Останавливаю фоновые процессы…'
 Get-Process SpotifyModRepair -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process rclone -ErrorAction SilentlyContinue | Where-Object {
+  $_.Path -eq (Join-Path $AppDir 'Tools\rclone.exe')
+} | Stop-Process -Force -ErrorAction SilentlyContinue
 try {
   Get-CimInstance Win32_Process | Where-Object {
     $_.CommandLine -and (
@@ -146,10 +150,17 @@ foreach ($name in $owned) {
 }
 
 if (Test-Path -LiteralPath $AppDir) {
-  Say 'Удаляю папку приложения…'
-  Remove-Item -LiteralPath $AppDir -Recurse -Force -ErrorAction SilentlyContinue
-  if (Test-Path -LiteralPath $AppDir) {
-    Warn "Не всё удалось удалить автоматически. Закройте Spotify и удалите вручную: $AppDir"
+  Say 'Удаляю компоненты приложения…'
+  Get-ChildItem -LiteralPath $AppDir -Force | Where-Object { $_.Name -ne 'Storage' } | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  if (Test-Path -LiteralPath (Join-Path $AppDir 'Storage')) {
+    Say "Личная медиатека сохранена в $AppDir\Storage"
+  }
+  if (-not (Get-ChildItem -LiteralPath $AppDir -Force)) {
+    Remove-Item -LiteralPath $AppDir -Force -ErrorAction SilentlyContinue
+  } elseif (Get-ChildItem -LiteralPath $AppDir -Force | Where-Object { $_.Name -ne 'Storage' }) {
+    Warn 'Не все компоненты удалось удалить. Закройте Spotify и повторите удаление.'
   }
 }
 

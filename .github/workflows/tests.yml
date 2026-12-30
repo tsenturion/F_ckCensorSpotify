@@ -31,4 +31,4 @@ jobs:
         run: node --test test_player.cjs
       - name: Lint
         working-directory: src/repair/replacements
-        run: python -m ruff check registry.py service.py metadata_search.py reference_audio.py test_replacements.py test_recommendations.py --select E9,F63,F7,F82
+        run: python -m ruff check registry.py service.py local_s3.py fill_local_s3.py metadata_search.py reference_audio.py test_replacements.py test_recommendations.py --select E9,F63,F7,F82

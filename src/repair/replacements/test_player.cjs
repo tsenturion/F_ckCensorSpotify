@@ -143,7 +143,7 @@ function fixture(options={}){
   'S=window.Spicetify;offline=false;audioContext=window.__testAudioContext;',
   'openRoom=uri=>opened.push(uri);',
   'window.tests={click:handleReplacementAction,preview:togglePreview,update,registerMenu,sync,renderPanel,restoreListening,toast,',
-  'mountPage,unmountPage,syncNativeScreens,navigatePage,',
+  'mountPage,unmountPage,syncNativeScreens,navigatePage,mixRange,mixTotalTime,refreshLikes,',
  'progress:()=>S.Player.getProgress(),onExit(){saveListening(false);resumeState.closing=true;stopMix()},',
   'nativeState:()=>engine.nativeGetState?.(),',
   'replacementChoice,reportPlayback,orderedFiles,mixTracks,shuffleMix,mixPlaylist,recommendationEntry,replacementEntry,',
@@ -175,6 +175,55 @@ function queueClick(label='',text=''){
  button.closest=selector=>selector==='button,[role="button"]'?button:selector==='aside'?panel:null;
  return {target:button,preventDefault(){},stopImmediatePropagation(){}}
 }
+
+test('Окно списка не пропускает строки при скачке на последнюю страницу и обратно',()=>{
+ const {mixRange,mixTotalTime}=fixture();
+ assert.equal(mixTotalTime([{ms:176432}]),' • 2 мин. 56 сек.');
+ assert.equal(mixTotalTime([{ms:1000},{ms:3605500}]),' • 1 ч. 0 мин.');
+ assert.equal(mixTotalTime([{ms:176432},{ms:0}]),'');
+ for(const total of [0,1,29,30,31,144,6152]){
+  for(const index of [0,30,71,143,3000,total-1,2,0]){
+   const first=Math.max(0,Math.min(index,total-1));
+   const {start,end}=mixRange(total,56*first,750);
+   assert.ok(start>=0&&start<=first);
+   assert.ok(end>=Math.min(first+14,total)&&end<=total);
+   assert.ok(end-start<=144)
+  }
+ }
+});
+
+test('Лайк связывает ремикс с настоящим треком Spotify и проверяет изменение',async()=>{
+ const x=fixture(),saved=new Set(),writes=[];
+ x.mix.active=true;x.setQueue([{id:'42',title:'Песня (Летний Remix)',artist:'Артист',ms:123000}]);
+ const s=x.window.Spicetify;
+ s.Platform.LibraryAPI={
+  contains:async(...ids)=>ids.map(id=>saved.has(id)),
+  add:async({uris})=>{writes.push(...uris);uris.forEach(id=>saved.add(id))},
+  remove:async({uris})=>{writes.push(...uris);uris.forEach(id=>saved.delete(id))}
+ };
+ let searches=0;
+ const item=(name,id)=>({item:{data:{name,uri:uri(id),artists:{items:[{profile:{name:'Артист'}}]}}}});
+ s.GraphQL={Definitions:{searchTracks:{}},Request:async()=>{
+  searches++;return {data:{searchV2:{tracksV2:{items:[item('Песня','B'),item('Песня - Летний Remix','C')]}}}}
+ }};
+ await x.click('mix:save:42');
+ assert.deepEqual(writes,[uri('C')]);assert.ok(x.mix.saved.has('42'));
+ x.mix.saved.clear();await x.refreshLikes();assert.ok(x.mix.saved.has('42'));
+ await x.click('mix:save:42');
+ assert.equal(searches,1);assert.equal(x.mix.saved.size,0);
+ assert.deepEqual(writes,[uri('C'),uri('C')]);assert.ok(!x.calls.some(([op])=>op==='mixSave'))
+});
+
+test('Лайк при неоднозначном поиске ничего не меняет',async()=>{
+ const x=fixture(),s=x.window.Spicetify;
+ x.mix.active=true;x.setQueue([{id:'42',title:'Песня',artist:'Артист'}]);
+ let calls=0;
+ s.CosmosAsync={get:async()=>({tracks:{items:['A','B'].map(id=>({uri:uri(id),name:'Песня',artists:[{name:'Артист'}]}))}})};
+ s.Platform.LibraryAPI={contains:async()=>{calls++;return [false]}};
+ await x.click('mix:save:42');
+ assert.equal(calls,0);assert.equal(x.mix.saved.size,0);
+ assert.match(x.notifications.at(-1),/однозначно/)
+});
 
 test('Свой файл ставит совпадения первыми, затем сортирует по свежести',()=>{
  const x=fixture();
@@ -270,6 +319,29 @@ function replacementRows(){
   {...track,title:'2 сердечка',uri:uri('B'),status:'warn',record:{id:'2'},variants:[catalog],auto:catalog.id},
   {...track,title:'Допинг',uri:uri('C'),status:'warn',record:{id:'3'},variants:[{...track.variants[0],id:'file:3',key:'three'}]}]
 }
+
+test('Смена записи не запрашивает паузу у собственной карточки при пустой базе Spotify',async()=>{
+ const x=fixture({ignorePause:true}),rows=replacementRows();
+ x.player.item=null;
+ x.events.on('update',({data})=>{x.api._state=data});
+ x.showList(rows);await x.click('listen');await until(()=>!!x.audio);
+ await x.api.skipToNext();
+ assert.equal(x.virtual.uri,rows[1].uri,x.toast.textContent);
+ x.mix.active=true;x.setQueue([{id:'42',title:'Тест',artist:'Автор',ms:150000}]);
+ await x.click('mix:start');assert.equal(x.virtual.source,'mix');
+ assert.equal(x.calls.filter(([op])=>op.startsWith('pause')).length,0)
+});
+
+test('Смена записи при изменении сохранённого объекта Spotify не блокирует очередь',async()=>{
+ const x=fixture({ignorePause:true});x.mix.active=true;
+ x.setQueue(['41','42','43'].map(id=>({id,title:'Запись '+id,artist:'Автор',ms:150000})));
+ await x.click('mix:start');await until(()=>!!x.audio);
+ x.player.isPaused=false;
+ await x.api.skipToNext();
+ assert.equal(x.virtual.index,1,x.toast.textContent);
+ await until(()=>!!x.audio);x.endAudio();await until(()=>x.virtual.index===2);
+ assert.equal(x.calls.filter(([op])=>op.startsWith('pause')).length,0)
+});
 
 test('Фоновая пауза Spotify останавливает автоматическую замену и не блокирует «Замены»',async()=>{
  const x=fixture(),rows=replacementRows(),nativeRow={...track,chosen:'file:1',status:'done'};
@@ -454,15 +526,20 @@ test('Настоящий отказ паузы Spotify не запускает �
  assert.ok(x.calls.some(([op,body])=>op==='diagnostic'&&body.text.includes('Запуск отменён')))
 });
 
-test('Ошибка загрузки закрывает виртуальную сессию и не запускает старую музыку',async()=>{
- const x=fixture({readAudio:async()=>{throw Error('Ошибка чтения')}});
+test('Ошибка загрузки оставляет рекомендацию на паузе, повтор не запускает старую музыку',async()=>{
+ let fail=true;
+ const x=fixture({readAudio:async()=>{if(fail)throw Error('Ошибка чтения');return new ArrayBuffer(30000)}});
+ x.player.isPaused=false;
  x.mix.active=true;
  x.setQueue([{id:'2',artist:'Автор',title:'Запись 2',ms:30000,n:1,common:0,added:0}]);
  await x.click('mix:start');
  await until(()=>x.notifications.length>0,'нет сообщения об ошибке');
- assert.equal(x.virtual.active,false);
+ assert.ok(x.virtual.active&&x.virtual.paused&&x.virtual.deferred);
  assert.equal(x.player.isPaused,true);
  assert.ok(x.notifications.at(-1).includes('Ошибка чтения'));
+ fail=false;await x.api.resume();await until(()=>!!x.audio&&!x.audio.paused);
+ assert.equal(x.virtual.track.id,'2');
+ await x.click('mix:stop');assert.equal(x.virtual.active,false);
  assert.equal(x.calls.some(([op])=>['play','resume'].includes(op)),false);
 });
 
