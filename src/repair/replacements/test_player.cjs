@@ -83,6 +83,8 @@ function fixture(options={}){
   },
   async seekTo(ms){player.positionAsOfTimestamp=Number(ms)||0;player.timestamp=Date.now();calls.push(['seek',player.positionAsOfTimestamp]);events.emit('update',player)},
   async seekBy(ms){player.positionAsOfTimestamp+=Number(ms)||0;player.timestamp=Date.now();calls.push(['seekBy',Number(ms)||0]);events.emit('update',player)},
+  async setRepeat(mode){calls.push(['nativeRepeat',mode])},
+  async setShuffle(on){calls.push(['nativeShuffle',on])},
   async skipToNext(){calls.push(['nativeSkipNext'])},
   async skipToPrevious(){calls.push(['nativeSkipPrevious'])}
  };
@@ -90,7 +92,7 @@ function fixture(options={}){
   async setVolume(v){pb.__volume=v;calls.push(['setVolume',v])},async raiseVolume(){pb.__volume=Math.min(1,pb.__volume+.0625)},
   async lowerVolume(){pb.__volume=Math.max(0,pb.__volume-.0625)}};
  const Player={origin:api,data:{get item(){return api.getState().item}},addEventListener(){},removeEventListener(){},
-  getDuration:()=>player.duration,getVolume:()=>pb.__volume,next(){}};
+  getProgress:()=>player.positionAsOfTimestamp,getDuration:()=>player.duration,getVolume:()=>pb.__volume,next(){}};
  Object.defineProperty(Player,'data',{get(){return api.getState()}});
  const history={location:{pathname:'/index.html',state:null},
   push(value){pushes.push(value);history.location.pathname=value;return value}};
@@ -113,7 +115,9 @@ function fixture(options={}){
    return {ok:true,arrayBuffer:async()=>raw}
   }
   if(op==='lookup')return {ok:true,json:async()=>({record:null})};
-  const data=op==='mark'?{version:2,rows:[{...track,marked:true,uri:body.uri,mark:body.ms}]}:
+  const data=op==='recommendations'&&options.rows?{rows:options.rows,total:options.rows.length,version:10,
+    examples:{},catalogSource:'s3',available:options.rows.map(t=>t.id),saved:[],hidden:[]}:
+   op==='mark'?{version:2,rows:[{...track,marked:true,uri:body.uri,mark:body.ms}]}:
    op==='approve'?{version:3,rows:[{...track,uri:body.uri,title:body.track.title,artist:body.track.artist,
     marked:true,status:'approved',chosen:'file:full',approved:body.id,bookmark:body.id,
     variants:[{...track.variants[0],key:'local:full#1',id:'file:full'},{kind:'reference',key:body.id,id:body.id,
@@ -121,22 +125,25 @@ function fixture(options={}){
    op==='refresh'?{wait:18}:op==='mixCovers'?{}:{same:true};
   return {ok:true,json:async()=>data}
  }
- const localStorage={values:new Map(),getItem(k){return this.values.has(k)?this.values.get(k):null},
+ const localStorage={values:options.storage||new Map(),getItem(k){return this.values.has(k)?this.values.get(k):null},
   setItem(k,v){this.values.set(k,String(v))},removeItem(k){this.values.delete(k)}};
  const window={Spicetify:S,addEventListener(){},removeEventListener(){},document,innerWidth:1250,innerHeight:900,
   localStorage,getComputedStyle:()=>({display:'block',flexDirection:'column'}),
   __player:player,__testAudioContext:audioCtx,__testEvents:events,__testNodes:nodes};
  const context={window,document,AbortSignal,URL,setTimeout:later,clearTimeout:laterCancel,setInterval:every,clearInterval(){},
   fetch:fakeFetch,localStorage,getComputedStyle:window.getComputedStyle,innerWidth:1250,innerHeight:900,opened,
+  ResizeObserver:class{observe(){} disconnect(){}},
   navigator:{clipboard:{writeText:async()=>{}}},console};
  const setup=[
   'S=window.Spicetify;offline=false;audioContext=window.__testAudioContext;',
   'openRoom=uri=>opened.push(uri);',
-  'window.tests={click:handleReplacementAction,preview:togglePreview,update,registerMenu,sync,renderPanel,',
+  'window.tests={click:handleReplacementAction,preview:togglePreview,update,registerMenu,sync,renderPanel,restoreListening,',
+  'mountPage,unmountPage,syncNativeScreens,navigatePage,',
+  'progress:()=>S.Player.getProgress(),onExit(){saveListening(false);resumeState.closing=true;stopMix()},',
   'replacementChoice,reportPlayback,orderedFiles,mixTracks,shuffleMix,mixPlaylist,recommendationEntry,replacementEntry,',
   'updateMixQueue,room,engineTick,syncMixControls,mountFlag,mountSide,showRoom,closeRoom,drawMix,playMix,startListen,',
   'startVirtual,advanceVirtual,finishVirtual,leaveVirtualSession,virtualPause,virtualResume,virtualSeek,emitVirtualQueue,',
-  'refreshQueueDrawer,handleVirtualLyrics,handleQueueButton,handleVirtualQueueClick,syncNativeListenUi,hookMiniPlayer,',
+ 'refreshQueueDrawer,handleVirtualLyrics,handleQueueButton,handleVirtualShuffle,handleVirtualQueueClick,syncNativeListenUi,hookMiniPlayer,',
   'playFullReplacement,togglePreview,reportPlayback,handleReplacementAction,setVariant:i=>{variant=i},setSelected(v){selected=v},',
   'setRow(t){selected=t.uri;known.set(t.uri,t)},getJob:()=>job,row:()=>selectedRow(),',
   'showList(rows,scope="all",query=""){mix.active=false;room.hidden=false;room.isConnected=true;state.rows=rows;',
@@ -151,7 +158,7 @@ function fixture(options={}){
  ].join('\n');
  const code=source.replace('__CSS__',"''").replace('startup();',setup+'\ninitEngine();');
  vm.runInNewContext(code,context);
- Object.assign(context.window.tests,{calls,timers,intervals,notifications,menus,opened,pushes,audioSources});
+ Object.assign(context.window.tests,{calls,timers,intervals,notifications,menus,opened,pushes,audioSources,window,document});
  return context.window.tests
 }
 
@@ -507,6 +514,49 @@ test('Ограничение повторной проверки объясня�
  const x=fixture();await x.click('refresh');assert.match(x.notifications[0],/18 с/);
 });
 
+test('Панель оставляет последнюю версию рядом со Spotify и не сбрасывает выбор при обновлении',async()=>{
+ const x=fixture();
+ const variants=Array.from({length:7},(_,i)=>({...track.variants[0],id:'file:'+i,key:'k'+i}));
+ const row={...track,chosen:'file:0',variants};
+ x.showList([row]);
+ const html=()=>x.nodes.get('aside').innerHTML;
+ await x.click('panelVersions');
+ assert.equal((html().match(/class="version-choice/g)||[]).length,8);
+ await x.click('version:6');
+ assert.match(html(),/class="version-tab on" data-rpl="version:6"/);
+ await x.click('version:-1');
+ assert.match(html(),/class="version-tab on" data-rpl="version:-1"/);
+ assert.match(html(),/data-rpl="version:6"/);assert.match(html(),/>\+5<\/button>/);
+ await x.click('version:6');
+ x.sync({version:10,rows:[{...row,variants:variants.slice().reverse()}]});
+ assert.match(html(),/class="version-tab on" data-rpl="version:0"/);
+ assert.equal(x.row().chosen,'file:0');
+ await x.click('list');assert.ok(x.room.classList.contains('list-only'));
+ await x.click('pick:'+row.uri);assert.ok(!x.room.classList.contains('list-only'));
+ assert.match(html(),/class="version-tab on" data-rpl="version:6"/)
+});
+
+test('Панель переносит позицию между файлом и Spotify, сохраняет паузу и не подтверждает замену',async()=>{
+ const x=fixture();
+ x.showList([{...track,variants:[track.variants[0],{...track.variants[0],key:'two',id:'file:2'}]}]);
+ await x.click('panelPlay');await until(()=>!!x.audio);
+ assert.equal(Math.round(x.audio.currentTime),113);
+ await x.click('panelBack10');
+ assert.equal(Math.round(x.audio.currentTime),103);
+ await x.click('version:-1');
+ assert.equal(x.player.isPaused,false);assert.ok(Math.abs(x.player.positionAsOfTimestamp-103000)<1000);
+ await x.click('panelNext10');
+ await x.click('version:1');await until(()=>!!x.audio);
+ assert.equal(Math.round(x.audio.currentTime),113);
+ await x.click('panelPlay');
+ assert.equal(x.virtual.paused,true);
+ await x.click('version:0');
+ assert.equal(x.player.isPaused,true);assert.ok(!x.audio);
+ await x.click('panelPlay');await until(()=>!!x.audio);
+ assert.equal(Math.round(x.audio.currentTime),113);
+ assert.equal(x.calls.some(([op])=>['select','approve'].includes(op)),false);
+});
+
 test('Панель показывает версии, действия и предупреждение о разнице длительности',async()=>{
  const x=fixture();x.setRow({...track,record:{id:'1',unversioned:true},variants:[{...track.variants[0],review:true}]});
  x.renderPanel();const html=x.nodes.get('aside').innerHTML;
@@ -580,13 +630,188 @@ test('Ручной выбор остаётся важнее записи из б
  assert.equal(x.replacementChoice(track.uri).id,'file:1');
 });
 
-test('Нативная очередь временно уступает место панели замен и возвращает её после закрытия',()=>{
+test('Смена даты запускает отфильтрованную очередь даже с тем же первым треком',async()=>{
+ const x=fixture();x.mix.active=true;
+ const now=Math.floor(Date.now()/1000);
+ x.setQueue([1,2,3].map(id=>({id:String(id),artist:'Автор',title:'Трек '+id,ms:60000,n:1,
+  observed:id===1,added:[0,now-300,now-90000,0][id]})));
+ await x.click('mix:start');
+ assert.equal(x.virtual.queue.length,3);
+ await x.click('mix:date:day');
+ assert.equal(x.virtual.queue.length,3);
+ await x.click('mix:start');
+ assert.equal(x.virtual.queue.length,1);assert.equal(x.virtual.paused,false);
+ x.mix.date='unknown';assert.equal(x.mixTracks()[0].id,'3');
+ x.mix.date='observed';assert.equal(x.mixTracks()[0].id,'1');
+});
+
+test('Текст из замен открывается через историю Spotify и получает только данные текущей записи',async()=>{
+ const x=fixture();
+ x.player.item.metadata={isrc:'old','artist_name:2':'Чужой артист'};
+ x.player.item.external_ids={isrc:'old'};
+ x.showList([{...track,artist:'Первый, Второй'}]);
+ await x.click('listen');
+ const item=x.api.getState().item;
+ assert.equal(item.metadata.artist_name,'Первый');
+ assert.equal(item.metadata['artist_name:1'],'Второй');
+ assert.equal(item.metadata['artist_name:2'],undefined);
+ assert.equal(item.metadata.isrc||item.external_ids.isrc,undefined);
+ const button={getAttribute:()=> 'false'};
+ const event={target:{closest:()=>button},preventDefault(){},stopImmediatePropagation(){}};
+ x.handleVirtualLyrics(event);
+ assert.equal(x.history.location.pathname,'/lyrics-plus');
+ x.syncNativeListenUi();
+ x.handleVirtualLyrics(event);
+ assert.equal(x.history.location.pathname,'/index.html');assert.equal(x.room.hidden,false);
+ assert.equal(x.virtual.active,true)
+});
+
+test('Штатные переключатели повтора и перемешивания действуют только на текущую очередь',async()=>{
+ const x=fixture();x.mix.active=true;
+ x.setQueue([1,2,3].map(id=>({id:String(id),artist:'Автор',title:'Трек '+id,ms:30000,n:1})));
+ await x.click('mix:start');
+ const original=x.virtual.queue.slice();
+ await x.api.setShuffle(true);
+ assert.equal(x.api.getState().shuffle,true);assert.equal(x.virtual.queue[0],original[0]);
+ await x.api.skipToNext();const current=x.virtual.uri;
+ await x.api.setShuffle(false);
+ assert.deepEqual(x.virtual.queue,original);assert.equal(x.virtual.index,original.indexOf(current));
+ await x.api.setRepeat(1);
+ for(let i=x.virtual.index;i<original.length;i++)await x.api.skipToNext();
+ assert.equal(x.virtual.index,0);assert.equal(x.api.getState().repeat,1);
+ assert.equal(x.calls.some(([op])=>op==='nativeRepeat'||op==='nativeShuffle'),false);
+ x.leaveVirtualSession();
+ await x.api.setShuffle(true);await x.api.setRepeat(2);
+ assert.deepEqual(x.calls.slice(-2),[['nativeShuffle',true],['nativeRepeat',2]])
+});
+
+test('Штатная кнопка shuffle в нижней панели переключает виртуальную очередь',async()=>{
+ const x=fixture();x.mix.active=true;
+ x.setQueue([1,2,3].map(id=>({id:String(id),artist:'Автор',title:'Трек '+id,ms:30000,n:1})));
+ await x.click('mix:start');
+ const original=x.virtual.queue.slice();
+ const group={};const bar={};const skip={matches:selector=>selector==='[data-testid="control-button-skip-back"]'};
+ const button={parentElement:group,nextElementSibling:skip};
+ button.closest=selector=>selector==='[data-testid="now-playing-bar"]'?bar:selector==='.player-controls__left'?group:selector==='button'?button:null;
+ const target={closest:selector=>selector==='button'?button:null};
+ let prevented=0,stopped=0;
+ const event={target,preventDefault(){prevented++},stopImmediatePropagation(){stopped++}};
+ x.handleVirtualShuffle(event);
+ assert.equal(x.api.getState().shuffle,true);assert.equal(x.virtual.queue[0],original[0]);
+ assert.equal(prevented,1);assert.equal(stopped,1);
+ x.handleVirtualShuffle(event);
+ assert.equal(x.api.getState().shuffle,false);assert.deepEqual(x.virtual.queue,original);
+});
+
+test('Перезапуск восстанавливает рекомендацию на паузе, очередь, караоке и позицию',async()=>{
+ const storage=new Map(),rows=[1,2,3].map(id=>({id:String(id),artist:'Автор',title:'Трек '+id,ms:180000,n:1}));
+ const x=fixture({storage});x.mix.active=true;x.setQueue(rows);
+ await x.click('mix:play:2');await until(()=>!!x.audio);
+ await x.api.seekTo(73500);await x.api.setRepeat(1);await x.api.setShuffle(true);
+ assert.equal(x.progress(),73500);
+ const queue=Array.from(x.virtual.queue);
+ x.onExit();
+ const y=fixture({storage,rows});
+ y.sync({version:4,mixVersion:10,rows:[],localReady:true});
+ await y.restoreListening();
+ assert.equal(y.api.getState().item.name,'Трек 2');
+ assert.equal(y.api.getState().isPaused,true);
+ assert.equal(y.api.getState().repeat,1);assert.equal(y.api.getState().shuffle,true);
+ assert.equal(y.progress(),73500);assert.deepEqual(Array.from(y.virtual.queue),queue);
+ assert.equal(y.virtual.index,1);
+ y.engineTick();
+ assert.equal(y.calls.some(([op])=>['mixAudio','play','resume','pause'].includes(op)),false);
+ await y.api.resume();await until(()=>!!y.audio);
+ assert.equal(y.audio.currentTime,73.5);
+ await y.api.skipToNext();await until(()=>!!y.audio);
+ assert.equal(y.virtual.track.id,'3');
+ await y.api.play({uri:uri('B')});
+ const z=fixture({storage,rows});z.sync({version:4,mixVersion:10,rows:[]});
+ await z.restoreListening();assert.equal(z.virtual.active,false);
+});
+
+test('Замена после перезапуска ждёт сканирования файлов и сверяет версию, даже если изменился ID',async()=>{
+ const storage=new Map();
+ const x=fixture({storage});x.showList([track]);await x.click('listen');await until(()=>!!x.audio);
+ await x.api.seekTo(1250);await x.api.pause();x.onExit();
+ const y=fixture({storage});
+ y.sync({version:1,rows:[],localReady:false});await y.restoreListening();
+ assert.equal(y.virtual.active,false);
+ const local={...track.variants[0],id:'file:changed'};
+ y.sync({version:2,rows:[{...track,variants:[local]}],localReady:true});await y.restoreListening();
+ assert.equal(y.virtual.uri,track.uri);assert.equal(y.virtual.paused,true);
+ assert.equal(y.progress(),1250);
+ await y.api.resume();await until(()=>!!y.audio);
+ assert.equal(y.calls.find(([op])=>op==='listenAudio')[1].id,local.id);
+ assert.equal(y.audio.currentTime,1.25);
+ y.onExit();
+ const z=fixture({storage});
+ z.sync({version:3,rows:[{...track,variants:[{...local,key:'другой файл'}]}],localReady:true});
+ await z.restoreListening();assert.equal(z.virtual.active,false)
+});
+
+test('После перезапуска «Назад» учитывает позицию до загрузки аудио, а запуск Spotify отменяет восстановление',async()=>{
+ const storage=new Map(),rows=[1,2].map(id=>({id:String(id),artist:'Автор',title:'Трек '+id,ms:180000,n:1}));
+ const x=fixture({storage});x.mix.active=true;x.setQueue(rows);
+ await x.click('mix:play:2');await until(()=>!!x.audio);
+ await x.api.seekTo(50000);x.onExit();
+ const y=fixture({storage,rows});
+ y.sync({version:4,mixVersion:10,rows:[],localReady:true});
+ await y.restoreListening();
+ await y.api.skipToPrevious();
+ assert.equal(y.progress(),0);assert.equal(y.virtual.index,1);
+ assert.equal(y.calls.some(([op])=>op==='mixAudio'),false);
+ y.player.isPaused=false;y.events.emit('update',y.player);
+ assert.equal(y.virtual.active,false);
+});
+
+test('Мини-плеер обновляет обложку в уже открытом окне и возвращает прежнюю после выхода',async()=>{
+ const x=fixture();x.mix.active=true;x.setQueue([{id:'7',artist:'Автор',title:'Трек',ms:180000}]);
+ x.mix.covers.set('7',{cover:'cover/',ms:180000});
+ const img={src:'old',dataset:{},getAttribute(){return this.src}};
+ const root={dataset:{},style:{bg:'old',getPropertyValue(){return this.bg},setProperty(k,v){this.bg=v}}};
+ let tick;
+ const win={setInterval(fn){tick=fn},document:{querySelector:s=>s.includes('background')?root:img}};
+ x.window.documentPictureInPicture={window:win,requestWindow:async()=>win};
+ x.hookMiniPlayer();
+ await x.click('mix:play:7');await until(()=>!!x.audio);tick();
+ assert.equal(img.src,'cover/400x400');assert.match(root.style.bg,/400x400/);
+ await x.api.play({uri:uri('B')});tick();
+ assert.equal(img.src,'old');assert.equal(root.style.bg,'old');
+});
+
+test('Нативная очередь занимает правую колонку, список остаётся видимым',()=>{
  const x=fixture();x.showList([track]);
  let pressed='true';
  x.nodes.set('[data-testid="control-button-queue"]',{getAttribute:key=>key==='aria-pressed'?pressed:null});
  const button={getAttribute:()=> 'false'};
  x.handleQueueButton({target:{closest:selector=>selector==='[data-testid="control-button-queue"]'?button:null}});
- assert.equal(x.room.hidden,true);
- x.syncNativeListenUi();assert.equal(x.room.hidden,true);
- pressed='false';x.syncNativeListenUi();assert.equal(x.room.hidden,false);
+ assert.ok(x.room.classList.contains('with-queue'));assert.equal(x.room.hidden,false);
+ assert.ok(x.room.classList.contains('list'));
+ pressed='false';x.syncNativeScreens();assert.ok(!x.room.classList.contains('with-queue'));
+});
+
+test('Страница замен живёт в Spotify, смена раздела не прерывает трек',async()=>{
+ const rows=[1,2,3].map(id=>({id:String(id),artist:'Автор',title:'Песня '+id,ms:180000,n:2}));
+ const x=fixture({rows});
+ const host=x.document.createElement('div');host.isConnected=true;host.dataset.view='list';
+ x.navigatePage('/replacements');x.mountPage(host);
+ assert.equal(x.room.parentElement,host);
+ await x.click('mix:open');assert.equal(x.history.location.pathname,'/replacements/recommendations');
+ host.dataset.view='mix';x.mountPage(host);
+ await until(()=>x.mix.rows.length===3);
+ await x.click('mix:play:1');await until(()=>!!x.audio);
+ const panel=()=>x.nodes.get('aside').innerHTML;
+ assert.match(panel(),/Далее в очереди/);assert.match(panel(),/Текст песни/);
+ assert.doesNotMatch(panel(),/class="now-box mix-reason"/);
+ await x.click('mix:why:2');assert.match(panel(),/class="now-box mix-reason"/);
+ await x.click('mix:now');assert.match(panel(),/Песня 1/);
+ await x.click('mix:pick:3');assert.match(panel(),/Песня 1/);
+ await x.api.skipToNext();assert.match(panel(),/Песня 2/);
+ x.history.push('/collection/tracks');x.unmountPage(host);
+ assert.equal(x.room.isConnected,false);assert.equal(x.virtual.track.title,'Песня 2');
+ assert.equal(x.virtual.paused,false);
+ x.history.push('/replacements/recommendations');x.mountPage(host);
+ assert.equal(x.room.parentElement,host);assert.match(panel(),/Песня 2/);
+ await x.click('mix:return');assert.equal(x.history.location.pathname,'/replacements')
 });

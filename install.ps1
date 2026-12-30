@@ -25,7 +25,7 @@ $Ini = Join-Path $env:APPDATA 'spicetify\config-xpui.ini'
 $SpExtensions = Join-Path $env:APPDATA 'spicetify\Extensions'
 $LiveExtensions = Join-Path $env:APPDATA 'Spotify\Apps\xpui\extensions'
 $OurExtensions = @('adblock.js', 'replacements.js', 'spotify-ad-guard.js', 'unavailable-tracks.js')
-$ProjectVersion = '1.5.0'
+$ProjectVersion = '1.6.0'
 $BootstrapDir = $null
 
 function Say([string]$text) { Write-Host "== $text" -ForegroundColor Cyan }
@@ -152,6 +152,8 @@ try {
   foreach ($file in @(
       'src\repair\SpotifyModRepair.exe',
       'src\repair\deploy-replacements.py',
+      'src\repair\replacements\app\index.js',
+      'src\repair\replacements\app\manifest.json',
       'src\repair\replacements\service.py',
       'src\repair\replacements\reference_audio.py',
       'src\repair\replacements\replacements.js',
@@ -350,6 +352,10 @@ try {
       }
     }
     Set-Ini 'AdditionalOptions' 'extensions' ($newList -join '|')
+    $appsLine = (Select-String -LiteralPath $Ini -Pattern '^\s*custom_apps\s*=' | Select-Object -First 1).Line
+    $apps = @(($appsLine -replace '^\s*custom_apps\s*=', '' -split '\|') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($apps -notcontains 'replacements') { $apps += 'replacements' }
+    Set-Ini 'AdditionalOptions' 'custom_apps' ($apps -join '|')
     Say ("Расширения: " + ($newList -join '|'))
 
     New-Item -ItemType Directory -Path $AppDir -Force | Out-Null

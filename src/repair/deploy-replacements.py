@@ -12,6 +12,7 @@ LOCAL = Path(os.environ['LOCALAPPDATA']) / 'SpotifyModRepair'
 INSTALLED = LOCAL / 'Replacements'
 APPDATA = Path(os.environ['APPDATA'])
 EXTENSIONS = APPDATA / 'spicetify' / 'Extensions'
+APP = APPDATA / 'spicetify' / 'CustomApps' / 'replacements'
 LIVE = APPDATA / 'Spotify' / 'Apps' / 'xpui' / 'extensions'
 RUNTIME = ['registry.py', 'service.py', 'metadata_search.py', 'reference_audio.py',
            'replacements.css', 'README.md']
@@ -30,6 +31,9 @@ def install_seed(source, target):
 def main():
     INSTALLED.mkdir(parents=True, exist_ok=True)
     EXTENSIONS.mkdir(parents=True, exist_ok=True)
+    APP.mkdir(parents=True, exist_ok=True)
+    for name in ('index.js', 'manifest.json'):
+        shutil.copy2(REPLACEMENTS / 'app' / name, APP / name)
     key_file = INSTALLED / 'local.key'
     if not key_file.exists():
         key_file.write_text(secrets.token_hex(16), encoding='ascii')

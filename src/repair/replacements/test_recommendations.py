@@ -93,6 +93,21 @@ class RecommendationsTest(unittest.TestCase):
         self.lib.rebuild()
         self.assertEqual(service.catalog_dates(self.lib, now=1900000003)['8'], 1900000003)
 
+    def test_catalog_dates_survive_github_fallback(self):
+        primary={'1':dict(self.catalog['1'],v='1790000000'),'2':self.catalog['2']}
+        service.store(service.CATALOG_ADDED,dict(version=1,rows={'1':1790000000,'2':0}))
+        self.lib.idx=service.registry.Registry(dict(rows=primary,catalogSource='s3'))
+        self.assertEqual(service.catalog_dates(self.lib,1800000000),{'1':1790000000,'2':0})
+        self.lib.idx=service.registry.Registry(dict(rows={'3':self.catalog['3']},catalogSource='github'))
+        self.assertEqual(service.catalog_dates(self.lib,1800000001),{'3':0})
+        primary['4']=self.catalog['4']
+        self.lib.idx=service.registry.Registry(dict(rows=primary,catalogSource='s3'))
+        dates,observed=service.catalog_snapshot(self.lib,1800000002)
+        self.assertEqual(dates,{'1':1790000000,'2':0,'4':1800000002})
+        self.assertEqual(observed,{'4'})
+        primary['4']=dict(self.catalog['4'],v='1791200000')
+        self.assertEqual(service.catalog_snapshot(self.lib,1800000003),(dates,observed))
+
     def test_cover_ids(self):
         with self.assertRaises(ValueError):
             service.command(self.lib,'mixCovers',{'ids':['999']})

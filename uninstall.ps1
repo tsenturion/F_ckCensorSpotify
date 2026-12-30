@@ -119,6 +119,11 @@ if ((Test-Path -LiteralPath $Ini) -and (Test-Path -LiteralPath $Spicetify)) {
       ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notin $owned })
   }
   Set-Ini 'AdditionalOptions' 'extensions' ($remaining -join '|')
+  $appsLine = (Select-String -LiteralPath $Ini -Pattern '^\s*custom_apps\s*=' | Select-Object -First 1).Line
+  if ($appsLine) {
+    $apps = @(($appsLine -replace '^\s*custom_apps\s*=', '' -split '\|') | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'replacements' })
+    Set-Ini 'AdditionalOptions' 'custom_apps' ($apps -join '|')
+  }
   & $Spicetify -q -n apply
   if ($LASTEXITCODE -ne 0) {
     & $Spicetify --bypass-admin -q -n apply
@@ -127,6 +132,13 @@ if ((Test-Path -LiteralPath $Ini) -and (Test-Path -LiteralPath $Spicetify)) {
 }
 
 Say 'Удаляю файлы расширений…'
+$pageDir = Join-Path $env:APPDATA 'spicetify\CustomApps\replacements'
+foreach ($file in @('index.js','manifest.json')) {
+  Remove-Item -LiteralPath (Join-Path $pageDir $file) -Force -ErrorAction SilentlyContinue
+}
+if ((Test-Path -LiteralPath $pageDir) -and -not (Get-ChildItem -LiteralPath $pageDir -Force)) {
+  Remove-Item -LiteralPath $pageDir -ErrorAction SilentlyContinue
+}
 foreach ($name in $owned) {
   foreach ($dir in @($SpExtensions, $LiveExtensions)) {
     if ($dir) { Remove-Item -LiteralPath (Join-Path $dir $name) -Force -ErrorAction SilentlyContinue }

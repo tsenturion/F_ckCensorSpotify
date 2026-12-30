@@ -243,7 +243,7 @@ def loudness_gain(path):
 def recommendations(lib):
     """Частота артиста, затем знакомые пары и остальные участники записи."""
     counts,pairs=Counter(),Counter()
-    dates=catalog_dates(lib)
+    dates,observed=catalog_snapshot(lib)
     examples={}
     existing=set()
     for t in lib.all.values():
@@ -268,7 +268,8 @@ def recommendations(lib):
         common=max((pairs[p] for p in combinations(artists,2)),default=0)
         total=sum(counts[a] for a in artists)
         row=dict(id=rid,artist=t['artist'],title=t['title'],ms=t.get('ms',0),
-                 lead=lead,n=counts[lead],common=common,added=dates.get(rid,0))
+                 lead=lead,n=counts[lead],common=common,added=dates.get(rid,0),
+                 observed=rid in observed)
         results.append(((-counts[lead],-common,-total,lead,key[0],rid),row))
     results.sort(key=lambda x:x[0])
     source=lib.idx.data.get('catalogSource','github')
@@ -331,43 +332,66 @@ def mix_available(lib):
             if FC_BUCKET.fullmatch(str((item or {}).get('bucket') or ''))}
 
 
-def catalog_dates(lib, now=None):
-    """Когда запись появилась в каталоге. Новые ID замечаем по локальному снимку.
-
-    Старый S3-каталог хранит время версии записи в поле v. Для записей без даты
-    возвращаем 0; при следующем появлении такой записи в каталоге она получит
-    дату первого наблюдения. Исчезнувшие записи удаляем, чтобы повторное
-    добавление тоже считалось новым.
-    """
-    existed=CATALOG_ADDED.exists()
+def catalog_snapshot(lib, now=None):
+    """Храним последний успешный снимок каждого каталога и происхождение дат."""
+    data=lib.idx.data
+    source=data.get('catalogSource','github')
+    records=data.get('rows',{})
+    if not records:
+        return {},set()
     try:
-        saved=load(CATALOG_ADDED,{}) if existed else {}
+        saved=load(CATALOG_ADDED,{})
     except (OSError,ValueError,TypeError):
+        log('Не удалось прочитать даты каталога. Восстанавливаем снимок по версиям записей.')
         saved={}
-    previous=saved.get('rows') if isinstance(saved,dict) else None
-    valid=isinstance(previous,dict)
-    previous=previous if valid else {}
+    if not isinstance(saved,dict):
+        saved={}
+    previous=saved.get('rows')
+    previous=previous if isinstance(previous,dict) else {}
+    other=saved.get('other')
+    other=other if isinstance(other,dict) else {}
+    # В первом формате источник не сохранялся. Большой снимок при отказе S3
+    # относится к S3, даже если на диске уже опубликована резервная таблица.
+    prior_source=saved.get('source')
+    if not prior_source:
+        prior_source='s3' if len(previous)>len(records) and source=='github' and data.get('sources',{}).get('s3',{}).get('error') else source
+    if prior_source!=source:
+        previous,other=other,previous
+    markers=saved.get('observed')
+    observed={x for x in markers if isinstance(x,str)} if isinstance(markers,list) else set()
     stamp=int(now if now is not None else time.time())
     fresh={}
-    for rid,record in lib.idx.data.get('rows',{}).items():
+    additions=0
+    for rid,record in records.items():
         try:
-            known=int(previous.get(rid) or 0)
-        except (TypeError,ValueError):
+            known=int(previous.get(rid) or other.get(rid) or 0)
+        except (TypeError,ValueError,OverflowError):
             known=0
-        if known>0:
+        # Коррекция системных часов не должна стирать уже сохранённые даты.
+        if 946684800<=known<=4102444800:
             fresh[rid]=known
             continue
-        if valid and rid not in previous:
+        if previous and rid not in previous and rid not in other:
             fresh[rid]=stamp
+            observed.add(rid)
+            additions+=1
             continue
         version=str((record or {}).get('v') or '') if isinstance(record,dict) else ''
-        date=int(version) if version.isdecimal() else 0
-        if not 946684800<=date<=4102444800:
-            date=0
-        fresh[rid]=date
-    if not valid or fresh!=previous:
-        store(CATALOG_ADDED,dict(version=1,rows=fresh))
-    return fresh
+        date=int(version) if len(version)==10 and version.isdecimal() else 0
+        fresh[rid]=date if 946684800<=date<=stamp else 0
+    observed.intersection_update(fresh.keys() | other.keys())
+    snapshot=dict(version=2,source=source,rows=fresh,other=other,observed=sorted(observed))
+    if snapshot!=saved:
+        try:
+            store(CATALOG_ADDED,snapshot)
+            log(f'Снимок {source}: записей {len(fresh)}, новых {additions}, без даты {sum(v==0 for v in fresh.values())}.')
+        except OSError as exc:
+            log(f'Не удалось сохранить даты каталога: {exc}')
+    return fresh,observed
+
+
+def catalog_dates(lib, now=None):
+    return catalog_snapshot(lib,now)[0]
 
 
 def mix_variant(lib,rid):
@@ -701,6 +725,7 @@ class Library:
             sources=data.get('sources',{}),refreshing=self.refreshing,
             completed=self.completed,refreshError=self.refresh_error,
             active=self.active,count=len(data.get('rows',{})),size=len(self.all),local=len(self.local),
+            localReady=hasattr(self,'legacy'),
             stores=len({x['bucket'] for x in registry.github_rows(data).values() if x['bucket']}))
 
     def action(self,op,b):
@@ -1234,6 +1259,7 @@ def main(pid):
         server.lib=lib
         server.timeout=1
         log('Локальный модуль замен запущен.')
+        catalog_snapshot(lib)
         for fn in (watch_index,watch_local,watch_search):
             threading.Thread(target=fn,args=(lib,),daemon=True).start()
         while kernel.WaitForSingleObject(ctypes.c_void_p(parent),0)==258:
