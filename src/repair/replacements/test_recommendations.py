@@ -149,6 +149,21 @@ class RecommendationsTest(unittest.TestCase):
         self.assertEqual(variant['track_id'],'10')
         self.assertEqual(variant['version'],'5')
 
+    def test_s3_recommendation_keeps_github_fallback(self):
+        data = dict(catalogSource='s3', rows={
+            '10': dict(title='С трека S3', artist='Автор', bucket='', v='5', ms=121000,
+                       versioned=True),
+        }, githubRows={'10': dict(bucket='FkCensorData_22', v='7')})
+        self.lib.idx = service.registry.Registry(data)
+        self.lib.rebuild()
+        with patch.object(service, 'remote_file', return_value=Path('/tmp/s3-audio')) as remote, \
+                patch.object(service, 'render_audio', return_value=b'ok'):
+            self.assertEqual(service.mix_audio(self.lib, dict(id='10')), b'ok')
+        variant = remote.call_args.args[0]
+        self.assertEqual(variant['storage'], 's3')
+        self.assertEqual(variant['fallback_bucket'], 'FkCensorData_22')
+        self.assertEqual(variant['fallback_version'], '7')
+
     def test_saved(self):
         service.command(self.lib,'mixSave',dict(id='4',save=True))
         service.command(self.lib,'mixHide',dict(id='4',hide=True))

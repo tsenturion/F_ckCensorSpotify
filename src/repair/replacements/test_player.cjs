@@ -144,7 +144,8 @@ function fixture(options={}){
   'openRoom=uri=>opened.push(uri);',
   'window.tests={click:handleReplacementAction,preview:togglePreview,update,registerMenu,sync,renderPanel,restoreListening,toast,',
   'mountPage,unmountPage,syncNativeScreens,navigatePage,',
-  'progress:()=>S.Player.getProgress(),onExit(){saveListening(false);resumeState.closing=true;stopMix()},',
+ 'progress:()=>S.Player.getProgress(),onExit(){saveListening(false);resumeState.closing=true;stopMix()},',
+  'nativeState:()=>engine.nativeGetState?.(),',
   'replacementChoice,reportPlayback,orderedFiles,mixTracks,shuffleMix,mixPlaylist,recommendationEntry,replacementEntry,',
   'updateMixQueue,room,engineTick,syncMixControls,mountFlag,mountSide,showRoom,closeRoom,drawMix,playMix,startListen,',
   'startVirtual,advanceVirtual,finishVirtual,leaveVirtualSession,virtualPause,virtualResume,virtualSeek,emitVirtualQueue,',
@@ -269,6 +270,29 @@ function replacementRows(){
   {...track,title:'2 сердечка',uri:uri('B'),status:'warn',record:{id:'2'},variants:[catalog],auto:catalog.id},
   {...track,title:'Допинг',uri:uri('C'),status:'warn',record:{id:'3'},variants:[{...track.variants[0],id:'file:3',key:'three'}]}]
 }
+
+test('Фоновая пауза Spotify останавливает автоматическую замену и не блокирует «Замены»',async()=>{
+ const x=fixture(),rows=replacementRows(),nativeRow={...track,chosen:'file:1',status:'done'};
+ x.api._state=x.player;
+ x.sync({version:1,rows:[nativeRow],localReady:true});
+ await x.restoreListening();
+ await x.api.resume();
+ x.engineTick();
+ await until(()=>!!x.audio&&!x.audio.paused,'автоматическая замена не запустилась');
+ // Spotify Desktop обновляет внутреннее _state, но getState может вернуть
+ // последнее событие для панели; пауза пришла не через наш обработчик.
+ const paused={...x.player,isPaused:true,positionAsOfTimestamp:1234,timestamp:Date.now()};
+ x.api._state=paused;
+ assert.equal(x.nativeState().isPaused,true,'нативная пауза не видна движку');
+ assert.equal(x.api.getState().isPaused,true);
+ x.engineTick();
+ await until(()=>x.audio.paused,'звук автоматической замены не встал на паузу');
+ x.showList(rows,'warn');
+ await x.click('listen');
+ await until(()=>x.virtual.active&&x.virtual.source==='replacements'&&!!x.audio&&!x.audio.paused,
+  'виртуальная очередь не запустилась после фоновой паузы');
+ assert.equal(x.virtual.paused,false);
+});
 
 test('Очередь замен играет запись из S3 из предзагрузки без ожидания',async()=>{
  const x=fixture(),rows=replacementRows(),s3=rows[1].variants[0];

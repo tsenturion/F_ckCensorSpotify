@@ -138,68 +138,96 @@ def valid_link(url):
     return h.scheme=='https' and h.hostname in {'soundcloud.com','music.apple.com','musicbrainz.org','music.yandex.ru','music.youtube.com','www.youtube.com','youtu.be','open.spotify.com'}
 
 def remote_file(variant):
-    """Аудио из GitHub или S3-хранилища; ключ кэша включает версию файла."""
-    bucket=str(variant.get('bucket') or '')
+    """Аудио из активного источника; при сбое S3 используем копию из GitHub."""
     track=str(variant.get('track_id') or '')
     version=str(variant.get('version') or '')
     if not track.isdecimal() or not re.fullmatch(r'[A-Za-z0-9._-]{1,32}',version):
         raise ValueError()
     storage=str(variant.get('storage') or '')
     if storage not in ('github','s3'):
-        storage='s3' if variant.get('catalog')=='s3' and not bucket else 'github'
+        storage='s3' if variant.get('catalog')=='s3' and not variant.get('bucket') else 'github'
+    candidates=[]
     if storage=='s3':
-        folder=CACHE/'s3'
-        key=('s3',track,version)
-        url=registry.S3+'tracks/'+track+'?v='+quote(version)
-        timeout=90
+        candidates.append(('s3','',version))
+        fallback_bucket=str(variant.get('fallback_bucket') or '')
+        fallback_version=str(variant.get('fallback_version') or '')
+        if FC_BUCKET.fullmatch(fallback_bucket) and re.fullmatch(
+                r'[A-Za-z0-9._-]{1,32}',fallback_version):
+            candidates.append(('github',fallback_bucket,fallback_version))
     else:
+        bucket=str(variant.get('bucket') or '')
         if not FC_BUCKET.fullmatch(bucket):
             raise ValueError()
-        folder=CACHE/bucket
-        key=(bucket,track,version)
-        url=f'https://raw.githubusercontent.com/fcensor-data/{bucket}/refs/heads/main/tracks/{track}?v={quote(version)}'
-        timeout=45
-    target=folder/(track+'-'+version+'.audio')
-    if target.is_file() and target.stat().st_size>4096:
-        return target
-    with REMOTE_GUARD:
-        lock=REMOTE_LOCKS.setdefault(key,threading.Lock())
-    with lock:
+        candidates.append(('github',bucket,version))
+    last=None
+    prepared=[]
+    for storage,bucket,target_version in candidates:
+        if storage=='s3':
+            folder=CACHE/'s3'
+            key=('s3',track,target_version)
+            url=registry.S3+'tracks/'+track+'?v='+quote(target_version)
+            timeout=25
+            label='S3'
+        else:
+            if not FC_BUCKET.fullmatch(bucket) or not re.fullmatch(
+                    r'[A-Za-z0-9._-]{1,32}',target_version):
+                continue
+            folder=CACHE/bucket
+            key=(bucket,track,target_version)
+            url=f'https://raw.githubusercontent.com/fcensor-data/{bucket}/refs/heads/main/tracks/{track}?v={quote(target_version)}'
+            timeout=20
+            label='хранилища F_ckCensor'
+        target=folder/(track+'-'+target_version+'.audio')
+        prepared.append((storage,bucket,target_version,folder,key,url,timeout,label,target))
+    # Сначала ищем любую готовую копию: локальный кэш S3 важнее резервной,
+    # а сохранённая резервная копия не должна снова ждать недоступный S3.
+    for storage,bucket,target_version,folder,key,url,timeout,label,target in prepared:
         if target.is_file() and target.stat().st_size>4096:
             return target
-        folder.mkdir(parents=True,exist_ok=True)
-        temp=folder/('.'+track+'-'+version+'-'+secrets.token_hex(4)+'.part')
-        total=0
-        try:
-            request=urllib.request.Request(url,headers={
-                'User-Agent':'SpotifyModRepair/1.6 (local audio replacement)',
-                'Cache-Control':'no-cache, max-age=0',
-            })
-            with urllib.request.urlopen(request,timeout=timeout) as response, temp.open('wb') as output:
-                while True:
-                    chunk=response.read(128*1024)
-                    if not chunk:
-                        break
-                    total+=len(chunk)
-                    if total>120*1024*1024:
+    for storage,bucket,target_version,folder,key,url,timeout,label,target in prepared:
+        with REMOTE_GUARD:
+            lock=REMOTE_LOCKS.setdefault(key,threading.Lock())
+        with lock:
+            if target.is_file() and target.stat().st_size>4096:
+                return target
+            folder.mkdir(parents=True,exist_ok=True)
+            for attempt in range(2):
+                temp=folder/('.'+track+'-'+target_version+'-'+secrets.token_hex(4)+'.part')
+                total=0
+                try:
+                    request=urllib.request.Request(url,headers={
+                        'User-Agent':'SpotifyModRepair/1.6 (local audio replacement)',
+                        'Cache-Control':'no-cache, max-age=0',
+                    })
+                    with urllib.request.urlopen(request,timeout=timeout) as response, temp.open('wb') as output:
+                        while True:
+                            chunk=response.read(128*1024)
+                            if not chunk:
+                                break
+                            total+=len(chunk)
+                            if total>120*1024*1024:
+                                raise ValueError()
+                            output.write(chunk)
+                    if total<=4096:
                         raise ValueError()
-                    output.write(chunk)
-            if total<=4096:
-                raise ValueError()
-            temp.replace(target)
-            for old in folder.glob(track+'-*.audio'):
-                if old!=target:
-                    try:
-                        old.unlink()
-                    except OSError:
-                        pass
-            log('Аудио замены получено из '+( 'S3' if storage=='s3' else 'хранилища F_ckCensor')+'.')
-            return target
-        except Exception as exc:
-            log(('S3' if storage=='s3' else 'Хранилище F_ckCensor')+' не отдал файл. '+type(exc).__name__)
-            raise ValueError() from exc
-        finally:
-            temp.unlink(missing_ok=True)
+                    temp.replace(target)
+                    for old in folder.glob(track+'-*.audio'):
+                        if old!=target:
+                            try:
+                                old.unlink()
+                            except OSError:
+                                pass
+                    log('Аудио замены получено из '+label+'.')
+                    return target
+                except Exception as exc:
+                    last=exc
+                    temp.unlink(missing_ok=True)
+                    if attempt==0:
+                        time.sleep(0.35)
+                finally:
+                    temp.unlink(missing_ok=True)
+            log(label+' не отдал файл. '+type(last).__name__)
+    raise ValueError() from last
 
 def measure_lufs(path):
     """Интегральная громкость файла по ITU-R BS.1770; результат кэшируется по версии файла."""
@@ -406,7 +434,14 @@ def mix_variant(lib,rid):
     if not re.fullmatch(r'[A-Za-z0-9._-]{1,32}',version):
         raise ValueError()
     if data.get('catalogSource')=='s3':
-        return dict(kind='fcensor',storage='s3',catalog='s3',track_id=rid,version=version)
+        result=dict(kind='fcensor',storage='s3',catalog='s3',track_id=rid,version=version)
+        github=registry.github_rows(data).get(rid,{})
+        fallback_bucket=str(github.get('bucket') or '')
+        fallback_version=str(github.get('v') or '')
+        if FC_BUCKET.fullmatch(fallback_bucket) and re.fullmatch(
+                r'[A-Za-z0-9._-]{1,32}',fallback_version):
+            result.update(fallback_bucket=fallback_bucket,fallback_version=fallback_version)
+        return result
     bucket=str(item.get('bucket') or '')
     if not FC_BUCKET.fullmatch(bucket):
         raise ValueError()
@@ -431,12 +466,22 @@ def saved_replacement(data,variant):
         return None
     folders=[]
     if variant.get('storage')=='s3':
-        folders.append('s3')
+        folders.append(('s3',version))
     record=registry.github_rows(data).get(rid,{})
-    if str(record.get('v'))==version and FC_BUCKET.fullmatch(record.get('bucket','')):
-        folders.append(record['bucket'])
-    for folder in folders:
-        path=CACHE/folder/(rid+'-'+version+'.audio')
+    fallback_bucket=str(variant.get('fallback_bucket') or '')
+    fallback_version=str(variant.get('fallback_version') or '')
+    if not fallback_bucket:
+        bucket=str(variant.get('bucket') or record.get('bucket') or '')
+        candidate_version=str(record.get('v') or version)
+        if FC_BUCKET.fullmatch(bucket) and (
+                variant.get('storage')=='github' or candidate_version==version):
+            fallback_bucket=bucket
+            fallback_version=candidate_version
+    if FC_BUCKET.fullmatch(fallback_bucket) and re.fullmatch(
+            r'[A-Za-z0-9._-]{1,32}',fallback_version):
+        folders.append((fallback_bucket,fallback_version))
+    for folder,file_version in folders:
+        path=CACHE/folder/(rid+'-'+file_version+'.audio')
         try:
             if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(CACHE.resolve()):
                 continue
@@ -653,6 +698,14 @@ class Library:
                 storage='s3' if catalog=='s3' else 'github'
                 bucket='' if storage=='s3' else record.get('bucket','')
                 version=str(record.get('catalogVersion') if storage=='s3' and record.get('catalogVersion') else record['v'])
+                fallback_bucket,fallback_version='',''
+                if storage=='s3':
+                    candidate_bucket=str(record.get('bucket') or '')
+                    candidate_version=str(record.get('v') or '')
+                    if FC_BUCKET.fullmatch(candidate_bucket) and re.fullmatch(
+                            r'[A-Za-z0-9._-]{1,32}',candidate_version):
+                        fallback_bucket=candidate_bucket
+                        fallback_version=candidate_version
                 variants.append(dict(source='F_ckCensor',kind='fcensor',
                     title=details.get('title') or t['title'],artist=details.get('artist') or t['artist'],
                     ms=int(record.get('ms') or details.get('ms') or t['ms'] or 0),id=fid,key=fid,
@@ -660,6 +713,7 @@ class Library:
                     note='Запись из каталога F_ckCensor',repo=True,bucket=bucket,
                     catalog=catalog,storage=storage,
                     changed=record.get('change',''),
+                    fallback_bucket=fallback_bucket,fallback_version=fallback_version,
                     track_id=str(record['id']),version=version))
             for other in index.get(identity(t),[]):
                 if uid!=other['uri']:

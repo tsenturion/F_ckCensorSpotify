@@ -350,6 +350,48 @@ class RemoteStorageTests(unittest.TestCase):
                 self.assertEqual(service.remote_file(variant), target)
                 self.assertEqual(len(calls), 1)
 
+    def test_s3_failure_falls_back_to_github_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp) / 'fcensor'
+            calls = []
+
+            def fake_urlopen(request, timeout=0):
+                calls.append(request.full_url)
+                if '/s3-1030490/' in request.full_url:
+                    raise urllib.error.URLError('offline')
+                return FakeResponse(b'y' * 9000)
+
+            variant = dict(storage='s3', catalog='s3', track_id='123', version='9',
+                           fallback_bucket='FkCensorData_22', fallback_version='7')
+            with mock.patch.object(service, 'CACHE', cache), \
+                    mock.patch.object(service.urllib.request, 'urlopen', side_effect=fake_urlopen), \
+                    mock.patch.object(service.time, 'sleep'):
+                target = service.remote_file(variant)
+                self.assertEqual(target, cache / 'FkCensorData_22' / '123-7.audio')
+                self.assertEqual(target.read_bytes(), b'y' * 9000)
+                self.assertEqual(calls, [
+                    'https://s3.spb.sprinthost.ru/s3-1030490/tracks/123?v=9',
+                    'https://s3.spb.sprinthost.ru/s3-1030490/tracks/123?v=9',
+                    'https://raw.githubusercontent.com/fcensor-data/FkCensorData_22/refs/heads/main/tracks/123?v=7',
+                ])
+                before = len(calls)
+                self.assertEqual(service.remote_file(variant), target)
+                self.assertEqual(len(calls), before,
+                                 'сохранённая резервная копия не должна заново ждать S3')
+
+    def test_saved_replacement_finds_cached_github_fallback_for_s3_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp) / 'fcensor'
+            path = cache / 'FkCensorData_22' / '123-7.audio'
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'y' * 9000)
+            data = {'catalogSource': 's3', 'rows': {},
+                    'githubRows': {'123': {'bucket': 'FkCensorData_22', 'v': '7'}}}
+            variant = dict(storage='s3', track_id='123', version='9',
+                           fallback_bucket='FkCensorData_22', fallback_version='7')
+            with mock.patch.object(service, 'CACHE', cache):
+                self.assertEqual(service.saved_replacement(data, variant), path)
+
 
 URI1 = 'spotify:track:' + 'A' * 22
 URI2 = 'spotify:track:' + 'B' * 22
@@ -737,6 +779,8 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(variant['catalog'], 's3')
         self.assertEqual(variant['version'], '9')
         self.assertEqual(variant['bucket'], '')
+        self.assertEqual(variant['fallback_bucket'], 'FkCensorData_22')
+        self.assertEqual(variant['fallback_version'], '7')
 
     def test_full_kind_excludes_cards_without_full_audio(self):
         self.assertEqual(reference_audio.full_kind('https://music.yandex.ru/album/1/track/2'), 'yandex')

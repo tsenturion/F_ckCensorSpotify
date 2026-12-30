@@ -1756,6 +1756,9 @@ function leaveVirtualSession(silent=false){
  startSequence++;
  if(!virtual.active)return;
  const wasListen=virtual.mode==='listen';
+ // Пока виртуальная сессия активна, нативный базовый слот остаётся на паузе.
+ // Забираем его до очистки virtual.base.
+ const st=engine.nativeGetState?.()||null;
  if(wasListen)clearListening();
  if(virtualQueueTimer){clearTimeout(virtualQueueTimer);virtualQueueTimer=0}
  virtual.active=false;virtual.paused=true;virtual.ended=false;virtual.positionMs=0;virtual.uri='';virtual.track=null;virtual.item=null;
@@ -1766,7 +1769,6 @@ function leaveVirtualSession(silent=false){
  if(audio){audio.close();audio=null}
  listenPrefetch=null;
  releaseEngineVolume();
- const st=engine.nativeGetState?.()||null;
  if(st){engine.real=st;if(!silent)refreshEngineState()}
  if(wasListen)restoreNativeQueue();
  if(!silent){update(true);syncMixControls()}
@@ -1796,7 +1798,7 @@ async function startVirtual(t,opts={}){
  if(virtual.active&&(virtual.mode!==mode||(mode==='listen'&&virtual.source!==source)))leaveVirtualSession(true);
  const starting=++startSequence;
  stopPreview(true);
- const underlying=engine.nativeGetState?.()||null;
+ let underlying=engine.nativeGetState?.()||null;
  if(opts.restoring&&underlying?.isPaused===false)return false;
  const queue=mode==='listen'
   ?(Array.isArray(opts.queue)&&opts.queue.length?opts.queue.slice():[t.uri])
@@ -1823,8 +1825,11 @@ async function startVirtual(t,opts={}){
  if(starting!==startSequence||underlying?.item?.uri!==engine.nativeGetState?.()?.item?.uri)return false;
  if(engine.nativeGetState?.()?.isPaused===false){
   diag('Запуск отменён: Spotify продолжает воспроизведение · '+(source||mode));
-  warn('Не удалось переключить трек. Spotify продолжает воспроизведение.');return false
+ warn('Не удалось переключить трек. Spotify продолжает воспроизведение.');return false
  }
+ // После успешной паузы сохраняем именно нативное состояние: из него
+ // восстановим Spotify при выходе из виртуальной сессии.
+ if(!virtual.active)underlying=engine.nativeGetState?.()||underlying;
  if(mode==='listen'&&!engine.nativeQueue)engine.nativeQueue=nativeQueueFallback();
  const missing=entry?.source==='replacements'&&!opts.restoring&&!resolveReplacement(entry);
  if(entry)t=entry.track;
@@ -2189,6 +2194,12 @@ async function initEngine(){
    const readState=engine.nativeGetState;
    let native=engine.real,displayed=null;
    if(readState)engine.nativeGetState=()=>{
+    // getState() Spotify может вернуть наше же событие для панели. В обычном
+    // режиме настоящую паузу/позицию хранит api._state; в виртуальной сессии
+    // базовое состояние уже сохранено в virtual.base.
+    if(virtual.active)return virtual.base?.item?virtual.base:(native||readState());
+    const internal=api._state;
+    if(internal){native=internal;return native}
     const state=readState();
     if(state&&state===displayed)return native;
     native=state;return native
