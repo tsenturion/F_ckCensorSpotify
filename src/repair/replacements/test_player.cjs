@@ -66,10 +66,15 @@ function fixture(options={}){
  };
  const nativeItem=(target)=>({...player.item,uri:target||player.item.uri,
   name:target===uri('B')?'Другой трек':'Трек',metadata:{...(player.item.metadata||{}),title:target===uri('B')?'Другой трек':'Трек'}});
+ // Как в Spotify Desktop, getState возвращает последнее событие update,
+ // в том числе отправленное расширением для отрисовки нижней панели.
+ let displayed=player;
+ events.addListener('update',({data})=>{displayed=data});
  const api={
-  getState:()=>player,
+  getState:()=>displayed,
   getEvents:()=>events,
   async pause(){
+   if(player.isPaused||options.ignorePause){calls.push(['pauseSkipped']);return}
    const at=player.positionAsOfTimestamp+(player.isPaused?0:Math.max(0,Date.now()-player.timestamp));
    player.positionAsOfTimestamp=at;player.isPaused=true;player.timestamp=Date.now();calls.push(['pause']);
    events.emit('update',player)
@@ -137,7 +142,7 @@ function fixture(options={}){
  const setup=[
   'S=window.Spicetify;offline=false;audioContext=window.__testAudioContext;',
   'openRoom=uri=>opened.push(uri);',
-  'window.tests={click:handleReplacementAction,preview:togglePreview,update,registerMenu,sync,renderPanel,restoreListening,',
+  'window.tests={click:handleReplacementAction,preview:togglePreview,update,registerMenu,sync,renderPanel,restoreListening,toast,',
   'mountPage,unmountPage,syncNativeScreens,navigatePage,',
   'progress:()=>S.Player.getProgress(),onExit(){saveListening(false);resumeState.closing=true;stopMix()},',
   'replacementChoice,reportPlayback,orderedFiles,mixTracks,shuffleMix,mixPlaylist,recommendationEntry,replacementEntry,',
@@ -150,7 +155,8 @@ function fixture(options={}){
   'known=new Map(rows.map(t=>[t.uri,t]));tab=scope;filter=query;selected="";showRoom(false)},',
   'setQueue(rows){mix.rows=rows;mix.available=new Set(rows.map(t=>t.id))},',
   'queue(){return mixPlaylist().map(t=>recommendationEntry(t))},',
-  'get virtual(){return virtual},get audio(){return audio},get engine(){return engine},get mix(){return mix},',
+ 'get virtual(){return virtual},get audio(){return audio},get engine(){return engine},get mix(){return mix},',
+ 'get listenPrefetch(){return listenPrefetch},',
   'get flag(){return flag},get player(){return window.__player},get events(){return window.__testEvents},',
   'get api(){return S.Platform.PlayerAPI},get pb(){return S.Platform.PlaybackAPI},get ctx(){return audioContext},',
   'get history(){return S.Platform.History},get state(){return state},get nodes(){return window.__testNodes},',
@@ -239,14 +245,15 @@ test('Штатные пауза, продолжение, перемотка и �
  assert.equal(x.api.getState().isPaused,true);
 });
 
-test('Замены слушают только сохранённые варианты и не меняют выбранную версию',async()=>{
+test('Замены слушают очередь и заранее готовят следующую версию',async()=>{
  const x=fixture();
  const row={...track,chosen:'file:1',status:'done'},second={...row,uri:uri('B'),title:'Трек 2',chosen:'file:2',variants:[{...track.variants[0],id:'file:2',key:'two'}]};
  x.showList([row,second]);
  await x.click('listen');await until(()=>!!x.audio,'аудио не загрузилось');
  assert.equal(x.virtual.source,'replacements');assert.equal(x.virtual.queue.length,2);
  assert.equal(x.virtual.track.uri,row.uri);
- assert.deepEqual(x.calls.filter(([op])=>op==='listenAudio').map(c=>c[1].uri),[row.uri]);
+ await until(()=>x.listenPrefetch?.uri===second.uri&&!!x.listenPrefetch.raw,'следующая версия не предзагружена');
+ assert.deepEqual(x.calls.filter(([op])=>op==='listenAudio').map(c=>c[1].uri),[row.uri,second.uri]);
  assert.equal(x.calls.some(([op])=>['audio','mixAudio'].includes(op)),false);
  x.room.isConnected=true;x.syncMixControls();
  assert.equal(x.nodes.get('.listen-start')['aria-label'],'Пауза');
@@ -254,6 +261,173 @@ test('Замены слушают только сохранённые вариа
  assert.deepEqual(x.calls.filter(([op])=>op==='listenAudio').map(c=>c[1].uri),[row.uri,second.uri]);
  assert.equal(x.state.rows.find(t=>t.uri===row.uri).chosen,'file:1');
  assert.equal(x.row().uri,second.uri);
+});
+
+function replacementRows(){
+ const catalog={kind:'fcensor',id:'fcensor:2',key:'fcensor:2',version:'8',catalog:'s3',source:'F_ckCensor',stored:false};
+ return [{...track,title:'2003',status:'warn',record:{id:'1'}},
+  {...track,title:'2 сердечка',uri:uri('B'),status:'warn',record:{id:'2'},variants:[catalog],auto:catalog.id},
+  {...track,title:'Допинг',uri:uri('C'),status:'warn',record:{id:'3'},variants:[{...track.variants[0],id:'file:3',key:'three'}]}]
+}
+
+test('Очередь замен играет запись из S3 из предзагрузки без ожидания',async()=>{
+ const x=fixture(),rows=replacementRows(),s3=rows[1].variants[0];
+ x.showList(rows,'warn');await x.click('listen');await until(()=>!!x.audio&&!x.audio.paused);
+ await until(()=>x.listenPrefetch?.uri===rows[1].uri&&!!x.listenPrefetch.raw,'запись S3 не предзагружена');
+ assert.ok(x.listenPrefetch.buffer,'следующая запись не декодирована заранее');
+ const requested=()=>x.calls.filter(([op,body])=>op==='listenAudio'&&body.uri===rows[1].uri);
+ assert.equal(requested().length,1);
+ assert.equal(requested()[0][1].id,s3.id);assert.equal(requested()[0][1].version,s3.version);
+ await x.click('listen:'+rows[1].uri);
+ await until(()=>x.virtual.index===1&&x.virtual.uri===rows[1].uri&&!!x.audio&&!x.audio.paused,
+  'запись из S3 не заиграла');
+ assert.equal(x.virtual.deferred,false);assert.equal(x.virtual.waitUntil,0);assert.equal(x.virtual.paused,false);
+ assert.equal(x.notifications.length,0);
+ assert.equal(requested().length,1,'предзагруженная запись запрошена повторно');
+ assert.equal(x.calls.some(([op])=>['audio','mixAudio','select','approve','playback'].includes(op)),false);
+ await until(()=>x.listenPrefetch?.uri===rows[2].uri,'следующая за S3-записью не готовится');
+});
+
+test('Очередь замен ждёт строку без файла и подхватывает локальную запись',async()=>{
+ const x=fixture(),rows=replacementRows();
+ const missing={...rows[1],title:'Пропажа',variants:[],auto:''};
+ const list=[rows[0],missing,rows[2]],seen=[];
+ x.events.on('queue_update',({data})=>seen.push(data));
+ x.showList(list,'warn');await x.click('listen');await until(()=>!!x.audio);
+ assert.deepEqual([...seen.at(-1).queued].map(t=>t.name),['Пропажа','Допинг']);
+ await x.api.skipToNext();
+ assert.equal(x.virtual.index,1);assert.equal(x.row().title,'Пропажа');
+ assert.equal(x.api.getState().item.name,'Пропажа');assert.equal(x.virtual.paused,true);
+ assert.equal(x.audio,null);assert.equal(x.virtual.deferred,true);assert.equal(seen.at(-1).queued[0].name,'Допинг');
+ const local={...track.variants[0],id:'file:9',key:'nine'};
+ x.sync({version:2,rows:[rows[0],{...missing,variants:[local],auto:local.id},rows[2]]});
+ await until(()=>!!x.audio&&!x.audio.paused);
+ assert.equal(x.virtual.uri,rows[1].uri);assert.equal(x.virtual.deferred,false);
+ assert.equal(x.calls.filter(([op])=>op==='listenAudio').at(-1)[1].id,local.id);
+ assert.equal(x.calls.some(([op])=>['audio','mixAudio','select','approve'].includes(op)),false);
+ x.endAudio();await until(()=>x.virtual.index===2&&!!x.audio);
+ assert.equal(x.virtual.track.title,'Допинг')
+});
+
+test('Очередь из правой карточки учитывает фильтр и продолжает запись из S3',async()=>{
+ const x=fixture(),rows=replacementRows();
+ x.showList([rows[0],{...track,uri:uri('D'),status:'pending'},...rows.slice(1)],'warn');
+ await x.click('panelPlay');await until(()=>!!x.audio);
+ assert.deepEqual([...x.virtual.queue],rows.map(t=>t.uri));
+ await until(()=>x.listenPrefetch?.uri===rows[1].uri&&!!x.listenPrefetch.raw,'S3-запись не предзагружена');
+ x.endAudio();
+ await until(()=>x.virtual.index===1&&x.virtual.uri===rows[1].uri&&!!x.audio&&!x.audio.paused,
+  'следующая запись не заиграла');
+ assert.equal(x.virtual.paused,false);assert.equal(x.virtual.track.title,'2 сердечка');
+ assert.equal(x.calls.filter(([op,body])=>op==='listenAudio'&&body.uri===rows[1].uri).length,1);
+ await until(()=>x.listenPrefetch?.uri===rows[2].uri,'третья запись не готовится');
+ await x.api.skipToNext();await until(()=>x.virtual.index===2&&x.virtual.uri===rows[2].uri&&!!x.audio);
+ assert.equal(x.calls.filter(([op,body])=>op==='listenAudio'&&body.uri===rows[2].uri).length,1)
+});
+
+test('Ожидание файла не включает музыку само после паузы, истечения минуты или перезапуска',async()=>{
+ for(const action of ['pause','timeout','restore']){
+  const storage=new Map(),rows=replacementRows();
+  const missing={...rows[1],title:'Пропажа',variants:[],auto:''};
+  const list=[rows[0],missing,rows[2]];
+  let x=fixture({storage});x.showList(list,'warn');
+  await x.click('listen');await until(()=>!!x.audio);
+  await x.api.skipToNext();
+  assert.equal(x.virtual.index,1);assert.equal(x.virtual.deferred,true);
+  if(action==='pause')await x.api.pause();
+  if(action==='timeout')x.virtual.waitUntil=Date.now()-1;
+  if(action==='restore'){
+   x.onExit();x=fixture({storage});
+   x.sync({version:1,rows:list,localReady:true});await x.restoreListening()
+  }
+  const local={...track.variants[0],id:'file:9',key:'nine'};
+  const ready={...missing,variants:[local],auto:local.id};
+  x.sync({version:2,rows:[rows[0],ready,rows[2]]});await flush();
+  assert.equal(x.virtual.index,1);assert.equal(x.virtual.paused,true);assert.equal(x.audio,null);
+  await x.api.resume();await until(()=>!!x.audio&&!x.audio.paused);
+  assert.equal(x.virtual.uri,ready.uri)
+ }
+});
+
+test('Очередь оставляет строку без версий и позволяет отменить ожидание из карточки',async()=>{
+ const x=fixture(),rows=replacementRows();
+ x.showList([rows[0],{...rows[1],record:null,variants:[],auto:''},rows[2]]);
+ await x.click('listen');await until(()=>!!x.audio);
+ await x.api.skipToNext();
+ assert.equal(x.virtual.uri,rows[1].uri);assert.equal(x.audio,null);
+ assert.match(x.nodes.get('aside').innerHTML,/Отменить ожидание/);
+ await x.click('cancelWait');
+ x.sync({version:2,rows:[rows[0],{...rows[1],variants:track.variants},rows[2]]});
+ await flush();assert.equal(x.virtual.paused,true);assert.equal(x.audio,null);
+ await x.api.skipToNext();await until(()=>x.virtual.uri===rows[2].uri&&!!x.audio);
+ assert.equal(x.row().uri,rows[2].uri)
+});
+
+test('Очередь сохраняет текущую строку при ошибке чтения файла, повторная попытка работает',async()=>{
+ let fail=true;
+ const x=fixture({readAudio:async()=>{if(fail)throw Error('Файл недоступен');return new ArrayBuffer(16)}});
+ x.player.isPaused=false;x.showList(replacementRows());
+ await x.click('listen');await until(()=>x.virtual.deferred);
+ assert.equal(x.virtual.track.title,'2003');assert.equal(x.virtual.paused,true);assert.equal(x.player.isPaused,true);
+ fail=false;await x.api.resume();await until(()=>!!x.audio&&!x.audio.paused);
+ assert.equal(x.virtual.index,0);assert.equal(x.player.isPaused,true)
+});
+
+test('Старая сокращённая очередь восстанавливается по вкладке, явная очистка сохраняется',async()=>{
+ const storage=new Map(),rows=replacementRows();
+ const x=fixture({storage});x.showList([rows[0],rows[2]],'warn');await x.click('listen');await until(()=>!!x.audio);
+ x.onExit();
+ const key=[...storage.keys()].find(k=>k.startsWith('rplListeningV1:')&&!k.endsWith(':position'));
+ const saved=JSON.parse(storage.get(key));
+ delete saved.view.fullRows;storage.set(key,JSON.stringify(saved));
+ const y=fixture({storage});y.sync({version:1,rows,localReady:true});await y.restoreListening();
+ assert.deepEqual([...y.virtual.queue],rows.map(t=>t.uri));
+ y.handleVirtualQueueClick(queueClick('','Очистить очередь'));y.onExit();
+ const z=fixture({storage});z.sync({version:1,rows,localReady:true});await z.restoreListening();
+ assert.deepEqual([...z.virtual.queue],[rows[0].uri])
+});
+
+test('Щелчок по другой замене меняет трек без повторной паузы Spotify',async()=>{
+ const x=fixture();x.player.isPaused=false;
+ const rows=['B','C','D'].map(id=>({...track,uri:uri(id),title:'Запись '+id,
+  variants:[{...track.variants[0],id:'file:'+id,key:id}]}));
+ x.showList(rows);
+ for(const row of rows){
+  await x.click('listen:'+row.uri);
+  assert.equal(x.api.getState().item.uri,row.uri,x.toast.textContent);
+  await until(()=>!!x.audio&&!x.audio.paused);
+  assert.equal(x.player.isPaused,true);
+ }
+ assert.deepEqual(x.calls.filter(([op])=>op==='listenAudio').map(([,body])=>body.uri),rows.map(t=>t.uri));
+ assert.deepEqual(x.calls.filter(([op])=>op.startsWith('pause')).map(([op])=>op),['pause']);
+ assert.equal(x.toast.isConnected,false);
+ x.leaveVirtualSession();
+ assert.equal(x.api.getState().item.uri,track.uri);
+ assert.equal(x.api.getState().isPaused,true)
+});
+
+test('Щелчок по строке во время прослушивания меняет замену, стрелка и просмотр на паузе открывают карточку',async()=>{
+ const x=fixture(),second={...track,uri:uri('B'),variants:[{...track.variants[0],id:'file:2',key:'two'}]};
+ x.showList([track,second]);
+ await x.click('listen:'+track.uri);await until(()=>!!x.audio);
+ await x.click('details:'+second.uri);
+ assert.equal(x.row().uri,second.uri);assert.equal(x.virtual.uri,track.uri);
+ await x.click('pick:'+second.uri);
+ assert.equal(x.virtual.uri,second.uri);await until(()=>!!x.audio);
+ assert.equal(x.audio.paused,false);
+ await x.api.pause();await x.click('pick:'+track.uri);
+ assert.equal(x.row().uri,track.uri);assert.equal(x.virtual.uri,second.uri);
+ assert.equal(x.virtual.paused,true);
+ assert.equal(x.calls.filter(([op])=>op.startsWith('pause')).length,0)
+});
+
+test('Настоящий отказ паузы Spotify не запускает вторую дорожку',async()=>{
+ const x=fixture({ignorePause:true});x.player.isPaused=false;
+ x.showList([track]);await x.click('listen');
+ assert.equal(x.virtual.active,false);assert.equal(x.audio,null);
+ assert.equal(x.calls.some(([op])=>op==='listenAudio'),false);
+ assert.equal(x.toast.isConnected,true);
+ assert.ok(x.calls.some(([op,body])=>op==='diagnostic'&&body.text.includes('Запуск отменён')))
 });
 
 test('Ошибка загрузки закрывает виртуальную сессию и не запускает старую музыку',async()=>{
@@ -305,10 +479,10 @@ test('Выбор записи и очистка из штатной очеред
 test('Конец записи переходит к следующей доступной и останавливается в конце очереди',async()=>{
  const x=fixture();x.mix.active=true;
  x.setQueue([1,2,3].map(id=>({id:String(id),artist:'Автор',title:'Запись '+id,ms:30000,n:1,common:0,added:0})));
- await x.startListen(x.queue(),0);await until(()=>!!x.audio,'первое аудио не загрузилось');
  x.mix.available.delete('2');
+ await x.startListen(x.queue(),0);await until(()=>!!x.audio,'первое аудио не загрузилось');
  x.endAudio();
- await until(()=>x.virtual.index===2&&x.engine.uri===x.virtual.uri&&!!x.audio,'следующая доступная запись не загрузилась');
+ await until(()=>x.virtual.index===1&&x.engine.uri===x.virtual.uri&&!!x.audio,'следующая доступная запись не загрузилась');
  assert.equal(x.virtual.track.id,'3');
  assert.deepEqual(x.calls.filter(([op])=>op==='mixAudio').map(c=>c[1].id),['1','3']);
  x.endAudio();
@@ -442,7 +616,7 @@ test('Следующая запись обновляет карточку рек
  assert.equal(x.mix.selected,'1');
 });
 
-test('Можно слушать другой вариант без подтверждения, недоступный файл в очередь не попадает',async()=>{
+test('Можно слушать другой вариант без подтверждения, несохранённый файл остаётся в очереди',async()=>{
  const x=fixture();
  const stored={kind:'fcensor',id:'fcensor:1',key:'stored-key',version:'8',ms:180000,source:'F_ckCensor',stored:true};
  const row={...track,chosen:'file:1',status:'done',variants:[track.variants[0],stored]};
@@ -452,7 +626,7 @@ test('Можно слушать другой вариант без подтве�
  await x.click('listenFull');
  await until(()=>!!x.audio,'другой вариант не загрузился');
  const entry=[...x.virtual.entries.values()][0];
- assert.equal(x.virtual.queue.length,1);
+ assert.deepEqual([...x.virtual.queue],[row.uri,second.uri]);
  assert.equal(entry.variant.id,'fcensor:1');assert.equal(entry.variant.version,'8');
  assert.equal(x.state.rows.find(t=>t.uri===row.uri).chosen,'file:1');
  assert.equal(x.calls.some(([op])=>['select','playback','approve'].includes(op)),false);

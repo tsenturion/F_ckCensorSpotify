@@ -25,7 +25,7 @@ $Ini = Join-Path $env:APPDATA 'spicetify\config-xpui.ini'
 $SpExtensions = Join-Path $env:APPDATA 'spicetify\Extensions'
 $LiveExtensions = Join-Path $env:APPDATA 'Spotify\Apps\xpui\extensions'
 $OurExtensions = @('adblock.js', 'replacements.js', 'spotify-ad-guard.js', 'unavailable-tracks.js')
-$ProjectVersion = '1.6.0'
+$ProjectVersion = '1.6.1'
 $BootstrapDir = $null
 
 function Say([string]$text) { Write-Host "== $text" -ForegroundColor Cyan }

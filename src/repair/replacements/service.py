@@ -452,7 +452,13 @@ def saved_replacement(data,variant):
 
 
 def listen_audio(lib,body):
-    """Полное прослушивание без подтверждения, изменения статуса или загрузки из сети."""
+    """Полное прослушивание без подтверждения и изменения статуса.
+
+    Сохранённые копии и локальные файлы читаем сразу, а недостающую версию
+    активного каталога получаем из S3 или резервного GitHub-хранилища.
+    """
+    target=None
+    remote=None
     with LOCK:
         row=lib.catalog.get(body.get('uri'),{})
         v=next((v for v in row.get('variants',()) if v['id']==body.get('id')
@@ -463,8 +469,13 @@ def listen_audio(lib,body):
             target=checked_local(lib,next((p for p,f in lib.local.items() if f['id']==v['id']),None))
         else:
             target=saved_replacement(lib.idx.data,v)
-            if not target:
-                raise ValueError('Файл недоступен')
+            if target is None:
+                # Не доверяем адресам или путям из запроса: берём только поля
+                # проверенного варианта активного каталога.
+                remote={key:v.get(key) for key in (
+                    'kind','storage','catalog','bucket','track_id','version')}
+    if target is None:
+        target=remote_file(remote)
     return render_audio(target,{},0)
 
 

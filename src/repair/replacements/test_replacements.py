@@ -820,7 +820,7 @@ class LibraryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 service.listen_audio(self.lib,req)
 
-    def test_listen_saved_version_only(self):
+    def test_listen_saved_version_falls_back_to_active_storage(self):
         folder=service.CACHE/'FkCensorData_22'
         folder.mkdir(parents=True)
         path=folder/'111-7.audio'
@@ -836,10 +836,43 @@ class LibraryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 service.listen_audio(self.lib,dict(req,version='8'))
             path.rename(folder/'111-8.audio')
-            with self.assertRaises(ValueError):
-                service.listen_audio(self.lib,req)
             self.lib.rebuild()
             self.assertFalse(next(v for v in self.row(URI1)['variants'] if v['kind']=='fcensor')['stored'])
+        with mock.patch.object(service,'remote_file',return_value=self.mp3) as remote, \
+             mock.patch.object(service,'render_audio',return_value=b'fixture') as render:
+            self.assertEqual(service.listen_audio(self.lib,req),b'fixture')
+        remote.assert_called_once()
+        variant=remote.call_args.args[0]
+        self.assertEqual(variant['storage'],'github')
+        self.assertEqual(variant['track_id'],'111')
+        self.assertEqual(variant['version'],'7')
+        render.assert_called_once_with(self.mp3,{},0)
+
+    def test_listen_unsaved_s3_version_is_fetched_on_demand(self):
+        self.lib.idx = registry.Registry({
+            'catalogSource': 's3',
+            'rows': {
+                '222': {'title': 'Тестовый трек', 'artist': 'Тестовый Исполнитель',
+                        'ms': 180000, 'v': '9', 'bucket': '', 'versioned': True},
+            },
+        })
+        self.lib.rebuild()
+        row = self.row(URI3)
+        v = next(v for v in row['variants'] if v['kind'] == 'fcensor')
+        self.assertFalse(v['stored'])
+        before = json.dumps(self.lib.marks, sort_keys=True)
+        req = dict(uri=URI3, id=v['id'], key=v['key'], version=v['version'])
+        with mock.patch.object(service, 'remote_file', return_value=self.mp3) as remote, \
+             mock.patch.object(service, 'render_audio', return_value=b'fixture') as render:
+            self.assertEqual(service.listen_audio(self.lib, req), b'fixture')
+        remote.assert_called_once()
+        variant = remote.call_args.args[0]
+        self.assertEqual(variant['storage'], 's3')
+        self.assertEqual(variant['track_id'], '222')
+        self.assertEqual(variant['version'], '9')
+        render.assert_called_once_with(self.mp3, {}, 0)
+        self.assertEqual(json.dumps(self.lib.marks, sort_keys=True), before)
+        self.assertFalse(self.row(URI3)['chosen'])
 
     def test_audio_returns_mp3_for_clip_and_chosen_variant(self):
         with mock.patch.object(service, 'remote_file', return_value=self.mp3) as remote:

@@ -75,6 +75,8 @@
 #rpl-room .entry-pick{position:static;flex:1;height:62px;justify-content:flex-start;text-align:left}
 #rpl-room .entry-pick::after{content:"";position:absolute;inset:0;border-radius:6px}
 #rpl-room .entry-pick:hover:not(:disabled){filter:none}
+#rpl-room .entry-details{position:relative;z-index:1;justify-self:center;width:30px;height:36px;border-radius:6px}
+#rpl-room .entry-details:hover{background:#ffffff16}
 #rpl-room .entry-cover{position:relative;display:block;flex:none;width:43px;height:43px}
 #rpl-room .entry-cover .tile{display:block;width:100%;height:100%;margin:0}
 #rpl-room .entry-cover span.tile{display:grid}
