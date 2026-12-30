@@ -14,7 +14,7 @@ class RecommendationsTest(unittest.TestCase):
         root = Path(temp.name)
         for owner, name in [(service.registry, 'INDEX'), (service, 'LIB'), (service, 'STATE'),
                             (service, 'HIDDEN_MIX'), (service, 'SAVED_MIX'), (service, 'CACHE'),
-                            (service, 'MUSIC'), (service, 'LOGS')]:
+                            (service, 'MUSIC'), (service, 'LOGS'), (service, 'CATALOG_ADDED')]:
             change = patch.object(owner, name, root / name)
             change.start()
             self.addCleanup(change.stop)
@@ -68,6 +68,30 @@ class RecommendationsTest(unittest.TestCase):
         self.lib.rebuild()
         self.assertIn('8', [r['id'] for r in self.feed()['rows']])
         self.assertGreater(self.feed()['version'], first['version'])
+
+    def test_catalog_dates_use_version_and_local_snapshots(self):
+        rows = self.lib.idx.data['rows']
+        rows['1']['v'] = '1790000000'
+        dates = service.catalog_dates(self.lib, now=1900000000)
+        self.assertEqual(dates['1'], 1790000000)
+        self.assertEqual(dates['2'], 0)
+        rows = dict(rows)
+        rows['8'] = dict(self.catalog['3'], title='Из обновления')
+        self.lib.idx = service.registry.Registry(dict(rows=rows))
+        self.lib.rebuild()
+        dates = service.catalog_dates(self.lib, now=1900000001)
+        self.assertEqual(dates['8'], 1900000001)
+        self.assertEqual(dates['1'], 1790000000)
+        fresh = next(r for r in self.feed()['rows'] if r['id'] == '8')
+        self.assertEqual(fresh['added'], 1900000001)
+        del rows['8']
+        self.lib.idx = service.registry.Registry(dict(rows=rows))
+        self.lib.rebuild()
+        self.assertNotIn('8', service.catalog_dates(self.lib, now=1900000002))
+        rows['8'] = dict(self.catalog['3'], title='Вернулась')
+        self.lib.idx = service.registry.Registry(dict(rows=rows))
+        self.lib.rebuild()
+        self.assertEqual(service.catalog_dates(self.lib, now=1900000003)['8'], 1900000003)
 
     def test_cover_ids(self):
         with self.assertRaises(ValueError):

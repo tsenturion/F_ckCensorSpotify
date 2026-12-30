@@ -30,6 +30,7 @@ STATE=ROOT/'marks.json'
 LIB=ROOT/'library.json'
 HIDDEN_MIX=ROOT/'recommendations-hidden.json'
 SAVED_MIX=ROOT/'recommendations-saved.json'
+CATALOG_ADDED=ROOT/'catalog-added.json'
 LOGS=ROOT/'Logs'
 ORIGIN='https://xpui.app.spotify.com'
 PORT=49838
@@ -242,6 +243,7 @@ def loudness_gain(path):
 def recommendations(lib):
     """Частота артиста, затем знакомые пары и остальные участники записи."""
     counts,pairs=Counter(),Counter()
+    dates=catalog_dates(lib)
     examples={}
     existing=set()
     for t in lib.all.values():
@@ -266,7 +268,7 @@ def recommendations(lib):
         common=max((pairs[p] for p in combinations(artists,2)),default=0)
         total=sum(counts[a] for a in artists)
         row=dict(id=rid,artist=t['artist'],title=t['title'],ms=t.get('ms',0),
-                 lead=lead,n=counts[lead],common=common)
+                 lead=lead,n=counts[lead],common=common,added=dates.get(rid,0))
         results.append(((-counts[lead],-common,-total,lead,key[0],rid),row))
     results.sort(key=lambda x:x[0])
     source=lib.idx.data.get('catalogSource','github')
@@ -327,6 +329,45 @@ def mix_available(lib):
         return set(rows)
     return {key for key,item in rows.items()
             if FC_BUCKET.fullmatch(str((item or {}).get('bucket') or ''))}
+
+
+def catalog_dates(lib, now=None):
+    """Когда запись появилась в каталоге. Новые ID замечаем по локальному снимку.
+
+    Старый S3-каталог хранит время версии записи в поле v. Для записей без даты
+    возвращаем 0; при следующем появлении такой записи в каталоге она получит
+    дату первого наблюдения. Исчезнувшие записи удаляем, чтобы повторное
+    добавление тоже считалось новым.
+    """
+    existed=CATALOG_ADDED.exists()
+    try:
+        saved=load(CATALOG_ADDED,{}) if existed else {}
+    except (OSError,ValueError,TypeError):
+        saved={}
+    previous=saved.get('rows') if isinstance(saved,dict) else None
+    valid=isinstance(previous,dict)
+    previous=previous if valid else {}
+    stamp=int(now if now is not None else time.time())
+    fresh={}
+    for rid,record in lib.idx.data.get('rows',{}).items():
+        try:
+            known=int(previous.get(rid) or 0)
+        except (TypeError,ValueError):
+            known=0
+        if known>0:
+            fresh[rid]=known
+            continue
+        if valid and rid not in previous:
+            fresh[rid]=stamp
+            continue
+        version=str((record or {}).get('v') or '') if isinstance(record,dict) else ''
+        date=int(version) if version.isdecimal() else 0
+        if not 946684800<=date<=4102444800:
+            date=0
+        fresh[rid]=date
+    if not valid or fresh!=previous:
+        store(CATALOG_ADDED,dict(version=1,rows=fresh))
+    return fresh
 
 
 def mix_variant(lib,rid):
@@ -807,6 +848,7 @@ def refresh_index(lib):
             lib.failed=fresh['failed']
             lib.refresh_error=''
             lib.rebuild()
+            catalog_dates(lib)
         WAKE.set()
     except Exception as e:
         error=registry.error_text(e)

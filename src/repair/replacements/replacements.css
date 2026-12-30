@@ -67,7 +67,7 @@
 #rpl-room .entry-pick{height:62px;border-radius:6px}
 #rpl-room .entry-pick>.row{overflow:hidden}
 #rpl-room .entry-listen{position:absolute;left:13px;top:50%;transform:translateY(-50%);width:43px;height:43px;border-radius:5px;color:#fff;background:#000a;opacity:0}
-#rpl-room .entry:hover .entry-listen,#rpl-room .entry-listen:focus-visible,#rpl-room .entry.now .entry-listen{opacity:1}
+#rpl-room .entry:hover .entry-listen,#rpl-room .entry-listen:focus-visible{opacity:1}
 #rpl-room .entry.now .entry-listen,#rpl-room .entry.now .entry-pick b{color:var(--green)}
 #rpl-room .entry:hover,#rpl-room .entry.active{background:#ffffff14}
 #rpl-room .entry.active:before{content:"";width:3px;position:absolute;left:0;top:13px;bottom:13px;border-radius:4px;background:var(--green)}
@@ -288,9 +288,12 @@ body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-t
 #rpl-room .mix-popup[hidden]{display:none}
 #rpl-room .mix-popup.sort{right:0}
 #rpl-room .mix-popup.scope{left:-15px}
+#rpl-room .mix-popup.date{right:0}
 #rpl-room .mix-popup button{display:flex;width:100%;padding:11px 12px;gap:15px;justify-content:space-between;font-size:14px;border-radius:3px}
 #rpl-room .mix-popup button:hover{background:#ffffff18}
 #rpl-room .mix-sort{gap:9px;font-size:14px}
+#rpl-room .mix-date{gap:7px;font-size:13px;white-space:nowrap}
+#rpl-room .mix-date span{overflow:hidden;text-overflow:ellipsis}
 #rpl-room .mix-start{display:flex;width:45px;height:45px;border-radius:50%;background:var(--green);color:black;flex:none}
 #rpl-room .mix-start:hover{color:black;transform:scale(1.05)}
 #rpl-room .mix-query{width:calc(100% - 40px);margin:0 20px 8px}
@@ -330,32 +333,6 @@ body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-t
 #rpl-room.tight:not(.narrow) .mix-stack{display:none}
 #rpl-room .mix-lines .mix-item .mix-control svg{width:20px;height:20px}
 
-/* Общая нижняя панель замен и рекомендаций. */
-#rpl-mix-player{position:fixed;inset:auto 0 0;z-index:985;padding:6px 18px;display:grid;grid-template-columns:1fr minmax(240px,40%) 1fr;align-items:center;gap:16px;background:#000;height:80px}
-#rpl-mix-player .mix-current{justify-content:flex-start;text-align:left;gap:13px}
-#rpl-mix-player .mix-current b{color:var(--green)}
-#rpl-mix-player .mix-cover{flex:none}
-#rpl-mix-player .tile{width:54px;height:54px}
-#rpl-mix-player .mix-letter{font-size:21px;font-weight:bold;background:linear-gradient(140deg,hsl(var(--h) 51% 47%),hsl(calc(var(--h) + 35) 60% 19%))}
-#rpl-mix-player .mix-transport{display:grid;gap:6px}
-#rpl-mix-player .mix-transport .row{justify-content:center;gap:13px}
-#rpl-mix-player .mix-toggle{width:33px;height:33px;border-radius:50%;background:#fff;color:#000}
-#rpl-mix-player .mix-toggle:hover{transform:scale(1.05);color:#000}
-#rpl-mix-player .mix-right{justify-content:flex-end;color:var(--dim)}
-#rpl-mix-player time,#rpl-mix-player .mix-index{font-variant-numeric:tabular-nums;color:var(--dim);font-size:12px;white-space:nowrap}
-#rpl-mix-player time{min-width:36px}
-#rpl-mix-player .mix-elapsed{text-align:right}
-#rpl-mix-player .mix-index{margin-right:12px}
-#rpl-mix-player input[type=range]{cursor:pointer;accent-color:var(--green)}
-#rpl-mix-player .mix-volume{width:min(7vw,100px)}
-#rpl-mix-player .mix-seek{appearance:none;flex:1;height:14px;background:linear-gradient(90deg,#fff var(--pos),#555 var(--pos)) center/100% 4px no-repeat}
-#rpl-mix-player .mix-seek:hover{background-image:linear-gradient(90deg,var(--green) var(--pos),#555 var(--pos))}
-#rpl-mix-player .mix-seek::-webkit-slider-thumb{appearance:none;height:12px;width:12px;border-radius:50%;background:#fff;opacity:0}
-#rpl-mix-player .mix-seek:is(:hover,:focus-visible)::-webkit-slider-thumb{opacity:1}
-@media(max-width:700px){
- #rpl-mix-player{padding:5px 9px;gap:7px;grid-template-columns:1fr 48% auto}
- #rpl-mix-player .mix-index,#rpl-mix-player .mix-cover,#rpl-mix-player .mix-right>svg{display:none}
-}
 @media(max-height:790px){
  #rpl-room .mix-head{height:49px}
  #rpl-room .mix-hero{min-height:0;padding:5px 22px 14px}
@@ -373,3 +350,28 @@ body.rpl-virtual-active .main-trackList-trackListRow.rpl-row-prev-native .main-t
  #rpl-room .mix-head .chip{padding:0 8px}
  #rpl-room .mix-open span{display:none}
 }
+@media(max-width:1080px){
+ #rpl-room .mix-date span{display:none}
+}
+
+/* Штатная панель для рекомендаций: URI у них синтетический, поэтому Spotify не
+   находит карточку трека. Заполняем пустое место панели нашими метаданными,
+   не заменяя ни одну из её кнопок. */
+body.rpl-native-synthetic .main-nowPlayingWidget-trackInfo{position:relative}
+#rpl-native-meta{position:absolute;left:0;top:0;z-index:4;display:flex;flex-direction:column;
+ width:clamp(120px,15vw,220px);gap:1px;min-width:0;overflow:hidden;pointer-events:none}
+#rpl-native-meta b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+ color:var(--text-base,#fff);font-size:14px;line-height:20px;font-weight:700}
+#rpl-native-meta span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+ color:var(--text-subdued,#b3b3b3);font-size:12px;line-height:16px}
+body.rpl-native-synthetic .main-nowPlayingWidget-coverArt .cover-art{position:relative;overflow:hidden}
+body.rpl-native-synthetic .main-nowPlayingWidget-coverArt .cover-art>img,
+body.rpl-native-synthetic .main-nowPlayingWidget-coverArt .cover-art>.cover-art-icon{display:none!important}
+body.rpl-native-synthetic [data-testid="now-playing-widget-v2"]>[data-npb-secondary="true"]{display:none!important}
+#rpl-native-art{position:absolute;inset:0;z-index:3;display:flex;align-items:center;justify-content:center;
+ overflow:hidden;border-radius:inherit;background:linear-gradient(145deg,#343434,#121212)}
+#rpl-native-art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#rpl-native-art span{color:#fff;font-size:20px;line-height:1;font-weight:700;opacity:.8}
+#rpl-native-art span[hidden],#rpl-native-art img[hidden]{display:none!important}
+body.rpl-listen [data-testid="lyrics-button"].rpl-lyrics-ready{opacity:1!important;color:var(--text-subdued,#b3b3b3)!important}
+#rpl-room[hidden]{display:none!important}
